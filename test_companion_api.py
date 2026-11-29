@@ -1,0 +1,318 @@
+"""目标、记忆、导出、危机和诊断接口。使用临时 SQLite，不调用付费 API。"""
+import json
+import os
+import tempfile
+import unittest
+from unittest.mock import patch
+
+_fd, _DB_PATH = tempfile.mkstemp(prefix="companion-test-", suffix=".db")
+os.close(_fd)
+os.environ["DATABASE_URL"] = "sqlite:///" + _DB_PATH
+os.environ["DEEPSEEK_API_KEY"] = "sk-test"
+os.environ["AUTH_SECRET"] = "unit-test-auth-secret"
+os.environ["CRON_SECRET"] = "unit-test-cron-secret"
+os.environ["APP_ENV"] = "test"
+os.environ["FRONTEND_URL"] = "http://localhost:3000"
+os.environ["AUTO_EXTRACT_MEMORIES"] = "false"
+os.environ.pop("DIAG_SECRET", None)
+
+import chat_backend  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+
+chat_backend.AUTO_EXTRACT = False
+_PHONE = 13800000000
+
+
+def _next_phone() -> str:
+    global _PHONE
+    _PHONE += 1
+    return str(_PHONE)
+
+
+class _Msg:
+    def __init__(self, content, tool_calls=None):
+        self.content = content
+        self.tool_calls = tool_calls
+
+
+class _Resp:
+    def __init__(self, message):
+        self.choices = [type("Choice", (), {"message": message})()]
+
+
+def _reply(text, emotion="thinking"):
+    body = json.dumps({"emotion": emotion, "reply": text}, ensure_ascii=False)
+    return _Resp(_Msg(body))
+
+
+class CompanionApiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._client_ctx = TestClient(chat_backend.app)
+        cls.client = cls._client_ctx.__enter__()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._client_ctx.__exit__(None, None, None)
+
+    def _auth(self, token):
+        return {"Authorization": f"Bearer {token}"}
+
+    def _register(self, confirm_adult=True, **extra):
+        payload = {"phone": _next_phone(), "password": "password123", **extra}
+        if confirm_adult is not None:
+            payload["confirm_adult"] = confirm_adult
+        response = self.client.post("/api/auth/register", json=payload)
+        return response
+
+    def test_app_exposes_docs_only_because_test_env(self):
+        self.assertEqual(chat_backend.app.docs_url, "/docs")
+        opened = self.client.get("/openapi.json")
+        self.assertEqual(opened.status_code, 200)
+
+    def test_product_card_is_public_and_honest(self):
+        body = self.client.get("/api/product").json()
+        self.assertIn("职业转型", body["positioning"])
+        self.assertEqual(body["pro_price"], "$7.99/月")
+        self.assertFalse(body["can_auto_notify_emergency_contact"])
+        phones = [item["phone"] for item in body["crisis_resources"]]
+        self.assertIn("12356", phones)
+        self.assertIn("010-82951332", phones)
+        self.assertNotIn("400-161-9995", phones)
+        self.assertEqual(body["free_memory_limit"], chat_backend.FREE_MEMORY_LIMIT)
+
+    def test_diagnostics_and_cron_require_secret(self):
+        for path in ("/api/db-check", "/api/tts-diagnose", "/api/metrics"):
+            denied = self.client.get(path)
+            self.assertEqual(denied.status_code, 401, path)
+        denied_cron = self.client.post("/api/cron/morning-greeting")
+        self.assertEqual(denied_cron.status_code, 401)
+        wrong = self.client.post("/api/cron/morning-greeting", params={"secret": "nope"})
+        self.assertEqual(wrong.status_code, 401)
+        checked = self.client.get("/api/db-check", params={"secret": "unit-test-cron-secret"})
+        self.assertEqual(checked.status_code, 200)
+        self.assertTrue(checked.json()["db_ready"])
+        self.assertNotIn("sk_live", checked.text)
+
+    def test_cron_with_secret_does_not_call_the_model(self):
+        with patch.object(chat_backend, "generate_greeting_text", return_value="【早安】测试"), \
+                patch.object(chat_backend, "daily_reflection", return_value={"status": "success", "added": 0}):
+            response = self.client.post(
+                "/api/cron/morning-greeting", params={"secret": "unit-test-cron-secret"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], "success")
+
+    def test_register_adult_flag_and_contact_consent(self):
+        blocked = self._register(confirm_adult=False)
+        self.assertEqual(blocked.json()["code"], "MINOR_BLOCKED")
+        legacy = self.client.post("/api/auth/register", json={
+            "phone": _next_phone(), "password": "password123"})
+        self.assertEqual(legacy.json()["status"], "success")
+        self.assertIsNone(legacy.json()["adult_confirmed"])
+        self.assertTrue(legacy.json()["needs_adult_confirm"])
+        missing_consent = self._register(
+            confirm_adult=True,
+            emergency_contact_name="妈妈",
+            emergency_contact_phone="13800138000",
+            emergency_contact_consent=False,
+        )
+        self.assertEqual(missing_consent.json()["code"], "CONTACT_INVALID")
+        ok = self._register(
+            confirm_adult=True,
+            emergency_contact_name="妈妈",
+            emergency_contact_phone="13800138000",
+            emergency_contact_consent=True,
+        )
+        body = ok.json()
+        self.assertTrue(body["adult_confirmed"])
+        self.assertEqual(body["emergency_contact"]["phone"], "13800138000")
+        self.assertIn("token", body)
+
+    def test_minor_flag_blocks_chat_and_profile_can_confirm(self):
+        registered = self._register(confirm_adult=True)
+        token = registered.json()["token"]
+        self.client.patch("/api/auth/profile", headers=self._auth(token),
+                          json={"confirm_adult": False})
+        with patch.object(chat_backend.client_chat.chat.completions, "create",
+                          side_effect=AssertionError("未成年不应调用模型")):
+            blocked = self.client.post("/api/chat", headers=self._auth(token), json={
+                "user_message": "你好", "voice_enabled": False})
+        self.assertEqual(blocked.json()["code"], "MINOR_BLOCKED")
+
+    def test_memory_edit_and_honest_cap(self):
+        registered = self._register()
+        token = registered.json()["token"]
+        headers = self._auth(token)
+        created = self.client.post("/api/memories", headers=headers, json={
+            "category": "goal", "content": "三个月内完成作品集"})
+        memory = created.json()["memory"]
+        self.assertEqual(memory["source"], "manual")
+        self.assertTrue(memory["created_at"])
+        edited = self.client.patch(f"/api/memories/{memory['id']}", headers=headers, json={
+            "content": "三个月内完成数据分析作品集", "category": "work"})
+        self.assertEqual(edited.json()["memory"]["category"], "work")
+        listed = self.client.get("/api/memories", headers=headers).json()
+        self.assertEqual(listed["usage"], 1)
+        self.assertIn("免费版", listed["plan_note"])
+        self.assertIn("$7.99/月", listed["plan_note"])
+        self.assertFalse(listed["is_pro"])
+        original_limit = chat_backend.FREE_MEMORY_LIMIT
+        chat_backend.FREE_MEMORY_LIMIT = 1
+        try:
+            capped = self.client.post("/api/memories", headers=headers, json={
+                "category": "event", "content": "第二条不该被免费档收下"})
+        finally:
+            chat_backend.FREE_MEMORY_LIMIT = original_limit
+        self.assertEqual(capped.json()["code"], "LIMIT_REACHED")
+        self.assertIn("$7.99/月", capped.json()["message"])
+
+    def test_goals_lookback_proposal_and_correction(self):
+        registered = self._register()
+        token = registered.json()["token"]
+        headers = self._auth(token)
+        self.client.put("/api/transition", headers=headers, json={
+            "from_role": "运营", "to_role": "数据分析", "context_note": "在职转型"})
+        created = self.client.post("/api/goals", headers=headers, json={
+            "title": "改完作品集", "detail": "两个案例", "progress": 10})
+        goal = created.json()["goal"]
+        self.client.post(f"/api/goals/{goal['id']}/checkins", headers=headers, json={
+            "note": "这周改了首页", "progress": 15})
+        corrected = self.client.patch(f"/api/goals/{goal['id']}", headers=headers, json={
+            "progress": 18, "detail": "首页和关于页"})
+        self.assertEqual(corrected.json()["goal"]["progress"], 18)
+
+        captured = {}
+
+        def _capture(**kwargs):
+            captured["messages"] = kwargs.get("messages")
+            return _reply("先看作品集还差哪一页。")
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_capture):
+            chat = self.client.post("/api/chat", headers=headers, json={
+                "user_message": "今天又改了一页作品集", "voice_enabled": False})
+        self.assertEqual(chat.json()["status"], "success")
+        self.assertIn("改完作品集", captured["messages"][0]["content"])
+        self.assertIn("职业转型", captured["messages"][0]["content"])
+        self.assertFalse(chat.json()["crisis"]["detected"])
+        self.assertEqual(chat.json()["affection"], 50)
+
+        class _Fn:
+            name = "propose_goal_update"
+            arguments = json.dumps({
+                "action": "progress", "goal_id": goal["id"],
+                "progress": 40, "note": "投了两家",
+            })
+
+        class _Call:
+            id = "call_1"
+            function = _Fn()
+
+        with patch.object(
+            chat_backend.client_chat.chat.completions, "create",
+            side_effect=[
+                _Resp(_Msg(None, [_Call()])),
+                _reply("我建议把进度改成 40，你确认后我才记。"),
+            ],
+        ):
+            proposed = self.client.post("/api/chat", headers=headers, json={
+                "user_message": "我投了两家数据分析岗", "voice_enabled": False})
+        self.assertEqual(proposed.json()["goal_proposals"][0]["progress"], 40)
+        still = self.client.get("/api/transition", headers=headers).json()
+        current = [item for item in still["goals"] if item["id"] == goal["id"]][0]
+        self.assertEqual(current["progress"], 18)
+        applied = self.client.post("/api/goals/apply", headers=headers, json={
+            "action": "progress", "goal_id": goal["id"], "progress": 30,
+            "note": "其实是投了一家，我改成 30",
+        })
+        self.assertEqual(applied.json()["goal"]["progress"], 30)
+
+        lookback = self.client.get("/api/transition/lookback?days=30", headers=headers).json()
+        self.assertIn("改完作品集", lookback["narrative"])
+        self.assertIn("运营", lookback["narrative"])
+        self.assertFalse(lookback["clamped"])
+        self.assertTrue(lookback["timeline"])
+
+    def test_crisis_response_shape(self):
+        registered = self._register(
+            emergency_contact_name="姐姐",
+            emergency_contact_phone="13900139000",
+            emergency_contact_consent=True,
+        )
+        headers = self._auth(registered.json()["token"])
+        with patch.object(
+            chat_backend.client_chat.chat.completions, "create",
+            return_value=_reply("你可以去死", "sad"),
+        ):
+            response = self.client.post("/api/chat", headers=headers, json={
+                "user_message": "我不想活了", "voice_enabled": False})
+        body = response.json()
+        crisis = body["crisis"]
+        self.assertTrue(crisis["detected"])
+        self.assertEqual(crisis["level"], "acute")
+        self.assertFalse(crisis["can_auto_notify"])
+        self.assertTrue(crisis["show_emergency_contact_prompt"])
+        self.assertEqual(crisis["emergency_contact"]["phone"], "13900139000")
+        self.assertIn("12356", body["reply"])
+        self.assertNotIn("你可以去死", body["reply"])
+        self.assertIn("AI", body["disclaimer"])
+
+    def test_guest_is_short_and_claimable(self):
+        denied = self.client.post("/api/auth/guest", json={"confirm_adult": False})
+        self.assertEqual(denied.json()["code"], "MINOR_BLOCKED")
+        guest = self.client.post("/api/auth/guest", json={"confirm_adult": True}).json()
+        headers = self._auth(guest["token"])
+        self.client.post("/api/memories", headers=headers, json={
+            "category": "transition", "content": "试用里写下了想做数据分析"})
+        self.client.post("/api/goals", headers=headers, json={"title": "试用目标：改简历"})
+        original = chat_backend.GUEST_MESSAGE_LIMIT
+        chat_backend.GUEST_MESSAGE_LIMIT = 1
+        try:
+            with patch.object(chat_backend.client_chat.chat.completions, "create",
+                              return_value=_reply("我们先看简历的第一段。")):
+                first = self.client.post("/api/chat", headers=headers, json={
+                    "user_message": "我想从运营转数据分析", "voice_enabled": False})
+                second = self.client.post("/api/chat", headers=headers, json={
+                    "user_message": "再问一句", "voice_enabled": False})
+        finally:
+            chat_backend.GUEST_MESSAGE_LIMIT = original
+        self.assertEqual(first.json()["status"], "success")
+        self.assertEqual(second.json()["code"], "GUEST_LIMIT")
+        claimed = self._register(guest_token=guest["token"])
+        new_headers = self._auth(claimed.json()["token"])
+        self.assertTrue(claimed.json()["guest_claim"]["claimed"])
+        memories = self.client.get("/api/memories", headers=new_headers).json()
+        self.assertTrue(any("数据分析" in item["content"] for item in memories["memories"]))
+        goals = self.client.get("/api/transition", headers=new_headers).json()
+        self.assertTrue(any(item["title"] == "试用目标：改简历" for item in goals["goals"]))
+        self.assertEqual(self.client.get("/api/auth/me", headers=headers).status_code, 401)
+
+    def test_export_and_delete(self):
+        registered = self._register()
+        token = registered.json()["token"]
+        headers = self._auth(token)
+        self.client.post("/api/goals", headers=headers, json={"title": "导出用的目标"})
+        self.client.post("/api/memories", headers=headers, json={
+            "category": "event", "content": "周四有一场信息面试"})
+        exported = self.client.get("/api/account/export", headers=headers).json()
+        self.assertIn("导出用的目标", exported["markdown"])
+        self.assertTrue(any(item["content"] == "周四有一场信息面试" for item in exported["memories"]))
+        markdown = self.client.get("/api/account/export?format=markdown", headers=headers)
+        self.assertIn("text/markdown", markdown.headers["content-type"])
+        self.assertIn("导出用的目标", markdown.text)
+        wrong = self.client.post("/api/account/delete", headers=headers, json={
+            "confirm": True, "password": "not-the-password", "scope": "data"})
+        self.assertEqual(wrong.json()["code"], "PASSWORD_REQUIRED")
+        wiped = self.client.post("/api/account/delete", headers=headers, json={
+            "confirm": True, "password": "password123", "scope": "data"})
+        self.assertEqual(wiped.json()["status"], "success")
+        self.assertIn("不会自动停扣", wiped.json()["billing_note"])
+        self.assertEqual(self.client.get("/api/memories", headers=headers).json()["total"], 0)
+        removed = self.client.delete(
+            "/api/account", headers=headers,
+            params={"confirm": "true", "password": "password123"})
+        self.assertTrue(removed.json()["account_removed"])
+        self.assertEqual(self.client.get("/api/auth/me", headers=headers).status_code, 401)
+
+
+if __name__ == "__main__":
+    unittest.main()
