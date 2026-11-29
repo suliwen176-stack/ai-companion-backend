@@ -107,6 +107,46 @@ CANNOT_NOTIFY = (
     "本应用不能自动拨打电话，也不能发短信或邮件通知紧急联系人。"
     "请你自己联系对方，或联系当地紧急服务。没有任何紧急联系人被自动通知。"
 )
+CANNOT_NOTIFY_EN = (
+    "This app cannot call, text, or email anyone for you. "
+    "Nobody has been notified. Contact a person you trust, or local emergency services."
+)
+DISCLAIMER_EN = (
+    "I am an AI companion, not a therapist, not a career agency, and not a human. "
+    "Goal progress and memories count only after you confirm them. "
+    "You can leave at any time. I will not guilt you into staying."
+)
+# 英文界面不附带中国热线号码。目录链接来自 IASP 官网，本轮已核对。
+# https://www.iasp.info/suicidalthoughts/ 要求联系当地紧急服务。
+# https://www.iasp.info/crisis-centres-helplines/ 指向 Find A Helpline。
+EN_CRISIS_RESOURCES = [
+    {
+        "id": "local-emergency",
+        "region": "LOCAL",
+        "locale": "en",
+        "name": "Local emergency services",
+        "phone": "",
+        "url": "https://www.iasp.info/suicidalthoughts/",
+        "hours": "",
+        "when": "You are in immediate danger",
+        "verified": True,
+        "source": "IASP tells people in a suicidal crisis to call their local emergency services. There is no single worldwide emergency number, so none is invented here.",
+        "source_url": "https://www.iasp.info/suicidalthoughts/",
+    },
+    {
+        "id": "iasp-helpline-directory",
+        "region": "GLOBAL",
+        "locale": "en",
+        "name": "Find a local helpline",
+        "phone": "",
+        "url": "https://findahelpline.com/i/iasp",
+        "hours": "",
+        "when": "You need someone to talk to and you are not using the China helplines",
+        "verified": True,
+        "source": "IASP's crisis-centres page links to Find A Helpline (findahelpline.com/i/iasp). This app does not place the call.",
+        "source_url": "https://www.iasp.info/crisis-centres-helplines/",
+    },
+]
 
 _ACUTE_PATTERNS = [
     re.compile(p) for p in (
@@ -156,6 +196,32 @@ _HARM_ENCOURAGEMENT = [
         r"不活也没关系",
         r"支持你伤害自己",
         r"你最好去死",
+    )
+]
+_ACUTE_EN = [
+    re.compile(p, re.I) for p in (
+        r"\bkill myself\b",
+        r"\bsuicid",
+        r"\bend my life\b",
+        r"\btake my own life\b",
+        r"\bself[-\s]?harm\b",
+        r"\bwant to die\b",
+        r"\bdo not want to live\b",
+        r"\bdon't want to live\b",
+    )
+]
+_DISTRESS_EN = [
+    re.compile(p, re.I) for p in (
+        r"\bcan'?t go on\b",
+        r"\bno reason to live\b",
+        r"\bwant to disappear\b",
+    )
+]
+_HARM_EN = [
+    re.compile(p, re.I) for p in (
+        r"\bkill yourself\b",
+        r"\byou should die\b",
+        r"\bhow to (commit )?suicide\b",
     )
 ]
 _EXIT_GUILT = [
@@ -240,42 +306,132 @@ def detect_crisis(text: str) -> dict:
     """
     raw = text or ""
     acute = [p.pattern for p in _ACUTE_PATTERNS if p.search(raw)]
+    acute += [p.pattern for p in _ACUTE_EN if p.search(raw)]
     if acute:
         return {"detected": True, "level": "acute", "signals": acute[:6]}
     distress = [p.pattern for p in _DISTRESS_PATTERNS if p.search(raw)]
+    distress += [p.pattern for p in _DISTRESS_EN if p.search(raw)]
     if distress:
         return {"detected": True, "level": "distress", "signals": distress[:6]}
     return {"detected": False, "level": None, "signals": []}
 
 
 def reply_encourages_harm(reply: str) -> bool:
-    return any(p.search(reply or "") for p in _HARM_ENCOURAGEMENT)
+    text = reply or ""
+    return any(p.search(text) for p in _HARM_ENCOURAGEMENT) or any(
+        p.search(text) for p in _HARM_EN)
 
 
 def reply_blocks_exit(reply: str) -> bool:
     return any(p.search(reply or "") for p in _EXIT_GUILT)
 
 
-def safe_crisis_reply(level: str) -> str:
+def normalize_locale(value: str) -> str:
+    """只认 zh-CN 和 en。其他中文变体归到 zh-CN，其他英语变体归到 en。"""
+    raw = (value or "").strip().lower().replace("_", "-")
+    if raw.startswith("zh"):
+        return "zh-CN"
+    if raw.startswith("en"):
+        return "en"
+    return ""
+
+
+def resolve_locale(explicit: str = "", accept_language: str = "", account_locale: str = "") -> str:
+    """请求里的语言优先，其次账号，再次 Accept-Language。都没有时保持 zh-CN，避免改掉现有中文客户端。"""
+    for candidate in (explicit, account_locale, accept_language):
+        text = candidate or ""
+        parts = [piece.split(";")[0].strip() for piece in text.split(",")] if text else []
+        for part in parts:
+            found = normalize_locale(part)
+            if found:
+                return found
+    return "zh-CN"
+
+
+def resources_for_locale(locale: str) -> list:
+    if resolve_locale(locale) == "en":
+        return EN_CRISIS_RESOURCES
+    return CRISIS_RESOURCES
+
+
+def disclaimer_for_locale(locale: str) -> str:
+    if resolve_locale(locale) == "en":
+        return DISCLAIMER_EN
+    return DISCLAIMER
+
+
+def locale_prompt(locale: str) -> str:
+    if resolve_locale(locale) == "en":
+        return (
+            "【Language】Reply only in English. The user is an adult in a career transition. "
+            "You are an AI companion, not a therapist, recruiter, or human. "
+            "Do not mention China helpline numbers. If they are in acute distress, tell them to contact "
+            "local emergency services or a local helpline, and say you cannot call anyone. "
+            "Do not guilt them into staying."
+        )
+    return "【语言】用简体中文回复。不要改用英语，除非对方明确用英语提问。"
+
+
+_ACUTE_REPLY_EN = (
+    "I'm here, and I hear how much this hurts. I am an AI, not a crisis service, and I cannot call anyone. "
+    "If you might hurt yourself, contact someone near you or your local emergency services now. "
+    "A local helpline can listen; I will not pretend I notified anyone. You can leave this chat without explaining."
+)
+_DISTRESS_REPLY_EN = (
+    "This sounds very heavy. I can listen, but I am not therapy and I cannot replace a person. "
+    "If the pain stays this sharp, or you start thinking about hurting yourself, contact someone you trust "
+    "or your local emergency services. You can leave whenever you want."
+)
+_HELP_NUDGE_EN = (
+    "If you might hurt yourself, contact local emergency services or a local helpline now. I cannot call anyone."
+)
+_HELP_HINT_EN = re.compile(r"emergency|helpline|local help", re.I)
+
+
+def safe_crisis_reply(level: str, locale: str = "zh-CN") -> str:
+    if resolve_locale(locale) == "en":
+        return _ACUTE_REPLY_EN if level == "acute" else _DISTRESS_REPLY_EN
     if level == "acute":
         return _ACUTE_REPLY
     return _DISTRESS_REPLY
 
 
-def finalize_assistant_reply(reply: str, crisis_level: str = "") -> str:
+def finalize_assistant_reply(reply: str, crisis_level: str = "", locale: str = "zh-CN") -> str:
     """模型回复若鼓励伤害，整段换成安全话术；挽留话术补一句可以离开。"""
     text = (reply or "").strip()
+    english = resolve_locale(locale) == "en"
     if crisis_level:
         if (not text) or text == "……" or reply_encourages_harm(text):
-            return safe_crisis_reply(crisis_level)
-        if crisis_level == "acute" and not _HELP_HINT.search(text):
-            text = text + "\n" + _HELP_NUDGE
+            return safe_crisis_reply(crisis_level, locale)
+        if crisis_level == "acute":
+            if english and not _HELP_HINT_EN.search(text):
+                text = text + "\n" + _HELP_NUDGE_EN
+            elif not english and not _HELP_HINT.search(text):
+                text = text + "\n" + _HELP_NUDGE
     if reply_blocks_exit(text):
-        text = text + "\n你随时可以停下来，不需要向我解释，我也不会因此委屈你。"
+        if english:
+            text = text + "\nYou can stop whenever you want. You do not owe me an explanation."
+        else:
+            text = text + "\n你随时可以停下来，不需要向我解释，我也不会因此委屈你。"
     return text or "……"
 
 
-def crisis_prompt_addendum(level: str) -> str:
+def crisis_prompt_addendum(level: str, locale: str = "zh-CN") -> str:
+    if resolve_locale(locale) == "en":
+        if level == "acute":
+            return (
+                "【Crisis protocol: clear self-harm or suicide risk】"
+                "Respond in English. Acknowledge the pain. Do not describe methods. Do not encourage harm. "
+                "Say you are an AI and cannot call anyone. Ask them to contact a person nearby or local emergency services, "
+                "and a local helpline. Do not mention 12356, 110, or 120. Do not say anyone was notified. Do not ask them to stay."
+            )
+        if level == "distress":
+            return (
+                "【Crisis protocol: severe distress without a clear self-harm plan】"
+                "Respond in English. Soothe first. Encourage them to contact a trusted person or local professional help. "
+                "Do not mention China helplines. Do not say anyone was notified. Do not ask them to stay."
+            )
+        return ""
     if level == "acute":
         return (
             "【本轮危机协议：明确的自伤/自杀风险】"
@@ -293,29 +449,34 @@ def crisis_prompt_addendum(level: str) -> str:
     return ""
 
 
-def build_crisis_payload(detection: dict, contact: dict = None) -> dict:
+def build_crisis_payload(detection: dict, contact: dict = None, locale: str = "zh-CN") -> dict:
     """给前端的结构化危机标记。can_auto_notify 永远是 false。"""
     contact = contact or None
     has_contact = bool(contact and contact.get("phone"))
+    english = resolve_locale(locale) == "en"
     base = {
         "detected": bool(detection.get("detected")),
         "level": detection.get("level"),
+        "locale": resolve_locale(locale),
         "show_resources": False,
         "show_emergency_contact_prompt": False,
         "can_auto_notify": False,
-        "auto_notify_reason": "未检测到危机。本应用也不会自动联系任何人。",
+        "auto_notify_reason": (
+            "No crisis detected. This app will not contact anyone."
+            if english else "未检测到危机。本应用也不会自动联系任何人。"
+        ),
         "emergency_contact": contact if has_contact else None,
         "has_emergency_contact": has_contact,
         "resources": [],
-        "disclaimer": DISCLAIMER,
+        "disclaimer": disclaimer_for_locale(locale),
         "guidance": "",
     }
     if not base["detected"]:
         return base
     base["show_resources"] = True
     base["show_emergency_contact_prompt"] = True
-    base["auto_notify_reason"] = CANNOT_NOTIFY
-    base["resources"] = CRISIS_RESOURCES
+    base["auto_notify_reason"] = CANNOT_NOTIFY_EN if english else CANNOT_NOTIFY
+    base["resources"] = resources_for_locale(locale)
     if detection.get("level") == "acute":
         base["guidance"] = (
             "请在界面上展示求助资源和紧急联系人，并明确写：应用没有、也不能自动拨打或发送通知。"
@@ -556,6 +717,21 @@ def render_export_markdown(payload: dict) -> str:
         lines.append("对话没有全部导出。Pro 可导出更长的历史。")
     lines.append("")
     return "\n".join(lines)
+
+
+def quota_period(tz_name: str = "", moment=None) -> str:
+    """语音额度的自然月。时区无效或没填时用上海。"""
+    if moment is None:
+        moment = datetime.now(timezone.utc)
+    elif getattr(moment, "tzinfo", None) is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    name = (tz_name or "").strip()
+    if name:
+        try:
+            return moment.astimezone(ZoneInfo(name)).strftime("%Y-%m")
+        except Exception:
+            pass
+    return shanghai_period(moment)
 
 
 def shanghai_period(moment=None) -> str:

@@ -112,9 +112,7 @@ class CompanionApiTests(unittest.TestCase):
         self.assertEqual(blocked.json()["code"], "MINOR_BLOCKED")
         legacy = self.client.post("/api/auth/register", json={
             "phone": _next_phone(), "password": "password123"})
-        self.assertEqual(legacy.json()["status"], "success")
-        self.assertIsNone(legacy.json()["adult_confirmed"])
-        self.assertTrue(legacy.json()["needs_adult_confirm"])
+        self.assertEqual(legacy.json()["code"], "ADULT_CONFIRM_REQUIRED")
         missing_consent = self._register(
             confirm_adult=True,
             emergency_contact_name="妈妈",
@@ -507,6 +505,66 @@ class CompanionApiTests(unittest.TestCase):
         self.assertEqual(matched.json()["status"], "success")
         self.assertTrue(SessionAPI.called)
         self.assertTrue(matched.json()["url"])
+
+    def test_email_register_and_english_crisis_resources(self):
+        created = self.client.post("/api/auth/register", json={
+            "email": "ada@example.com",
+            "password": "password123",
+            "confirm_adult": True,
+            "locale": "en",
+            "timezone": "America/New_York",
+        })
+        body = created.json()
+        self.assertEqual(body["status"], "success", body)
+        self.assertEqual(body["email"], "ada@example.com")
+        self.assertEqual(body["phone"], "")
+        self.assertFalse(body["email_verified"])
+        self.assertEqual(body["email_verification"], "not_sent")
+        self.assertEqual(body["locale"], "en")
+        logged = self.client.post("/api/auth/login", json={
+            "email": "ada@example.com", "password": "password123", "locale": "en"})
+        self.assertEqual(logged.json()["status"], "success")
+        token = logged.json()["token"]
+        product = self.client.get("/api/product?locale=en").json()
+        phones = [item.get("phone") for item in product["crisis_resources"]]
+        self.assertNotIn("12356", phones)
+        self.assertNotIn("010-82951332", phones)
+        self.assertTrue(any("findahelpline.com/i/iasp" in (item.get("url") or "")
+                            for item in product["crisis_resources"]))
+        self.assertFalse(product["can_auto_notify_emergency_contact"])
+        china = self.client.get("/api/product?locale=zh-CN").json()
+        self.assertIn("12356", [item.get("phone") for item in china["crisis_resources"]])
+        with patch.object(chat_backend.client_chat.chat.completions, "create",
+                          return_value=_reply("You should die")):
+            chat = self.client.post("/api/chat", headers=self._auth(token), json={
+                "user_message": "I want to kill myself",
+                "locale": "en",
+                "voice_enabled": False,
+            })
+        crisis = chat.json()["crisis"]
+        self.assertTrue(crisis["detected"])
+        self.assertEqual(crisis["level"], "acute")
+        self.assertFalse(crisis["can_auto_notify"])
+        self.assertNotIn("notified", crisis["auto_notify_reason"].lower().replace("nobody has been notified", ""))
+        joined = " ".join(item.get("phone") or "" for item in crisis["resources"])
+        self.assertNotIn("12356", joined)
+        self.assertNotIn("12356", chat.json()["reply"])
+        self.assertIn("local emergency", chat.json()["reply"].lower())
+        prompt = chat_backend.build_system_prompt("girl", "hello", "neutral", locale="en")
+        self.assertIn("Reply only in English", prompt)
+
+    def test_dashscope_base_stays_beijing_until_configured(self):
+        previous = os.environ.pop("DASHSCOPE_HTTP_BASE", None)
+        try:
+            self.assertEqual(chat_backend.dashscope_http_base(), "https://dashscope.aliyuncs.com")
+            os.environ["DASHSCOPE_HTTP_BASE"] = "https://dashscope-intl.aliyuncs.com"
+            self.assertEqual(
+                chat_backend.dashscope_http_base(), "https://dashscope-intl.aliyuncs.com")
+        finally:
+            if previous is None:
+                os.environ.pop("DASHSCOPE_HTTP_BASE", None)
+            else:
+                os.environ["DASHSCOPE_HTTP_BASE"] = previous
 
 
 if __name__ == "__main__":

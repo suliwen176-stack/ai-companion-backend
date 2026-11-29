@@ -19,6 +19,7 @@ import json
 import datetime
 import time
 import urllib.parse
+from zoneinfo import ZoneInfo
 from typing import Optional
 from openai import OpenAI
 from dotenv import load_dotenv
@@ -29,6 +30,7 @@ from sqlalchemy.orm import declarative_base, sessionmaker
 from companion_career import (
     AI_DISCLOSURE,
     CANNOT_NOTIFY,
+    CANNOT_NOTIFY_EN,
     CRISIS_RESOURCES,
     DEFAULT_FREE_MEMORY_LIMIT,
     DEFAULT_PRO_TTS_CHAR_LIMIT,
@@ -58,7 +60,13 @@ from companion_career import (
     normalize_goal_proposal,
     ops_secret_ok,
     render_export_markdown,
+    disclaimer_for_locale,
+    locale_prompt,
     price_public_fields,
+    quota_period,
+    normalize_locale,
+    resolve_locale,
+    resources_for_locale,
     select_memories_for_prompt,
     shanghai_period,
     should_expose_docs,
@@ -166,7 +174,10 @@ class User(Base):
     """账号：手机号 + 密码。client_id 是该账号所有数据的归属键"""
     __tablename__ = "users"
     id = Column(Integer, primary_key=True, index=True)
-    phone = Column(String, unique=True, index=True)
+    phone = Column(String, unique=True, index=True)  # 邮箱账号可以为空
+    email = Column(String, unique=True, index=True)
+    locale = Column(String, default="")
+    timezone = Column(String, default="")
     password_hash = Column(String)          # pbkdf2$iter$salt$hash
     client_id = Column(String, unique=True, index=True)
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
@@ -286,6 +297,9 @@ try:
         ("users", "emergency_consent", "INTEGER"),
         ("users", "is_guest", "INTEGER DEFAULT 0"),
         ("users", "guest_expires_at", "TIMESTAMP"),
+        ("users", "email", "VARCHAR"),
+        ("users", "locale", "VARCHAR"),
+        ("users", "timezone", "VARCHAR"),
     )
     with engine.connect() as conn:
         for _table, _col, _typ in _COLUMN_PATCHES:
@@ -386,7 +400,12 @@ def _user_payload(user) -> dict:
     """登录态里前端需要的账号字段。不返回密码哈希。"""
     adult = _as_bool_or_none(user.adult_confirmed)
     payload = {
-        "phone": user.phone if not user.is_guest else "",
+        "phone": user.phone if (user.phone and not user.is_guest and PHONE_RE.match(user.phone)) else "",
+        "email": (getattr(user, "email", "") or ""),
+        "locale": resolve_locale(getattr(user, "locale", "") or ""),
+        "timezone": getattr(user, "timezone", "") or "",
+        "email_verified": False,
+        "email_verification": "not_sent",
         "client_id": user.client_id,
         "adult_confirmed": adult,
         "needs_adult_confirm": adult is None,
@@ -401,6 +420,7 @@ def _user_payload(user) -> dict:
         user.client_id, premium,
         reason="free_plan" if not premium else "ok",
         engine="edge",
+        tz=getattr(user, "timezone", "") or "",
     )
     if premium and voice["reason"] != "fallback_error":
         if voice["remaining_chars"] > 0:
@@ -497,6 +517,9 @@ def require_user(request: Request):
         snapshot = {
             "id": user.id,
             "phone": user.phone,
+            "email": user.email or "",
+            "locale": user.locale or "",
+            "timezone": user.timezone or "",
             "password_hash": user.password_hash,
             "client_id": user.client_id,
             "adult_confirmed": user.adult_confirmed,
@@ -532,15 +555,21 @@ def _login_ok(phone: str):
     _LOGIN_ATTEMPTS.pop(phone, None)
 
 
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
 class AuthRequest(BaseModel):
-    phone: str
+    phone: Optional[str] = None
+    email: Optional[str] = None
     password: str
-    # 以下字段都是可选的，旧版前端只传手机号和密码仍然能注册
+    # 新注册必须 confirm_adult=true。已有手机号账号仍可登录。
     confirm_adult: Optional[bool] = None
     emergency_contact_name: Optional[str] = None
     emergency_contact_phone: Optional[str] = None
     emergency_contact_consent: Optional[bool] = None
     guest_token: Optional[str] = None
+    locale: Optional[str] = None
+    timezone: Optional[str] = None
 
 
 class ProfileUpdate(BaseModel):
@@ -549,20 +578,39 @@ class ProfileUpdate(BaseModel):
     emergency_contact_phone: Optional[str] = None
     emergency_contact_consent: Optional[bool] = None
     clear_emergency_contact: bool = False
+    locale: Optional[str] = None
+    timezone: Optional[str] = None
 
 
 class GuestRequest(BaseModel):
     confirm_adult: bool = False
+    locale: Optional[str] = None
+
+
+def _password_error(password: str, english: bool = False) -> str:
+    if not password or len(password) < 8:
+        return "Password must be at least 8 characters." if english else "密码至少 8 位"
+    if len(password) > 64:
+        return "Password must be at most 64 characters." if english else "密码最长 64 位"
+    return ""
 
 
 def _validate_phone_password(phone: str, password: str):
+    """保留给只传手机号的旧调用。"""
     if not PHONE_RE.match(phone or ""):
         return "请输入正确的 11 位大陆手机号"
-    if not password or len(password) < 8:
-        return "密码至少 8 位"
-    if len(password) > 64:
-        return "密码最长 64 位"
-    return ""
+    return _password_error(password)
+
+
+def _clean_timezone(value: str) -> str:
+    name = (value or "").strip()
+    if not name or len(name) > 64:
+        return ""
+    try:
+        ZoneInfo(name)
+    except Exception:
+        return ""
+    return name
 
 
 def _store_contact(user, name: str, phone: str, consent: bool):
@@ -600,22 +648,44 @@ def _client_ip(request: Request) -> str:
     return "unknown"
 
 
+def _auth_locale(req) -> str:
+    return resolve_locale(getattr(req, "locale", "") or "")
+
+
+def _identity_error(phone: str, email: str, english: bool) -> str:
+    if not phone and not email:
+        return ("Provide an email or a mainland China mobile number."
+                if english else "请提供邮箱，或 11 位大陆手机号。")
+    if phone and not PHONE_RE.match(phone):
+        return ("That is not an 11-digit mainland China mobile number."
+                if english else "请输入正确的 11 位大陆手机号")
+    if email and (len(email) > 120 or not EMAIL_RE.match(email)):
+        return "Enter a valid email address." if english else "请输入有效的邮箱"
+    return ""
+
+
 @app.post("/api/auth/register")
 def auth_register(req: AuthRequest):
-    err = _validate_phone_password(req.phone, req.password)
+    english = _auth_locale(req) == "en"
+    phone = (req.phone or "").strip()
+    email = (req.email or "").strip().lower()
+    err = _identity_error(phone, email, english) or _password_error(req.password, english)
     if err:
-        return {"status": "error", "message": err}
-    # 明确选择未满 18 则拒绝。不传该字段时仍允许注册，避免打断现有前端。
-    if req.confirm_adult is False:
-        return {"status": "error", "code": "MINOR_BLOCKED",
-                "message": "本服务只向年满 18 周岁的人提供拟人化陪伴。"}
+        body = {"status": "error", "message": err}
+        if email and ("邮箱" in err or err.startswith("Enter a valid")):
+            body["code"] = "EMAIL_INVALID"
+        return body
+    if req.confirm_adult is not True:
+        return {"status": "error",
+                "code": "MINOR_BLOCKED" if req.confirm_adult is False else "ADULT_CONFIRM_REQUIRED",
+                "message": ("You must confirm you are 18 or older."
+                            if english else "请确认你已年满 18 周岁。")}
     if not (DB_READY and SessionLocal):
-        return {"status": "error", "message": "数据库未就绪，请稍后再试"}
-    phone = req.phone.strip()
-    gate = _login_gate(phone)
+        return {"status": "error", "message": "数据库未就绪，请稍后再试" if not english else "Database is not ready."}
+    gate_key = email or phone
+    gate = _login_gate(gate_key)
     if gate:
         return {"status": "error", "message": f"尝试过于频繁，请 {max(gate // 60, 1)} 分钟后再试"}
-    contact_warning = ""
     if (req.emergency_contact_name or req.emergency_contact_phone):
         checked = validate_emergency_contact(
             req.emergency_contact_name or "", req.emergency_contact_phone or "",
@@ -625,14 +695,25 @@ def auth_register(req: AuthRequest):
                     "message": checked.get("message")}
     db = SessionLocal()
     try:
-        if db.query(User).filter(User.phone == phone).first():
-            return {"status": "error", "message": "该手机号已注册，请直接登录"}
-        user = User(phone=phone, password_hash=hash_password(req.password), is_guest=0)
-        if req.confirm_adult is True:
-            user.adult_confirmed = 1
-        contact_warning = _store_contact(
+        if phone and db.query(User).filter(User.phone == phone).first():
+            return {"status": "error", "code": "PHONE_TAKEN",
+                    "message": "该手机号已注册，请直接登录"}
+        if email and db.query(User).filter(User.email == email).first():
+            return {"status": "error", "code": "EMAIL_TAKEN",
+                    "message": "This email is already registered. Please log in." if english
+                    else "该邮箱已注册，请直接登录"}
+        user = User(
+            phone=phone or None,
+            email=email or None,
+            password_hash=hash_password(req.password),
+            is_guest=0,
+            adult_confirmed=1,
+            locale=_auth_locale(req),
+            timezone=_clean_timezone(req.timezone or ""),
+        )
+        _store_contact(
             user, req.emergency_contact_name or "", req.emergency_contact_phone or "",
-            bool(req.emergency_contact_consent)) or ""
+            bool(req.emergency_contact_consent))
         db.add(user)
         db.commit()
         db.refresh(user)
@@ -644,15 +725,13 @@ def auth_register(req: AuthRequest):
         db.refresh(user)
         seed_memories(user.client_id)
         log_event(user.client_id, "register")
-        print(f"[auth] 注册成功: {phone[:3]}****{phone[-4:]} -> {user.client_id}", flush=True)
+        label = (phone[:3] + "****" + phone[-4:]) if phone else (email.split("@")[0][:2] + "***")
+        print(f"[auth] 注册成功: {label} -> {user.client_id}", flush=True)
         body = {"status": "success", "token": make_token(user.id),
-                "phone": phone, "client_id": user.client_id}
+                "phone": phone, "email": email, "client_id": user.client_id}
         body.update(_user_payload(user))
         body["guest_claim"] = claim
-        if contact_warning:
-            body["contact_warning"] = contact_warning
-        if req.confirm_adult is None:
-            body["compliance_note"] = "新版客户端应让用户勾选已满 18 周岁后再注册，并传 confirm_adult=true。"
+        body["email_verification"] = "not_sent"
         return body
     except Exception:
         db.rollback()
@@ -664,26 +743,34 @@ def auth_register(req: AuthRequest):
 
 @app.post("/api/auth/login")
 def auth_login(req: AuthRequest):
-    err = _validate_phone_password(req.phone, req.password)
+    english = _auth_locale(req) == "en"
+    phone = (req.phone or "").strip()
+    email = (req.email or "").strip().lower()
+    err = _identity_error(phone, email, english) or _password_error(req.password, english)
     if err:
         return {"status": "error", "message": err}
     if not (DB_READY and SessionLocal):
-        return {"status": "error", "message": "数据库未就绪，请稍后再试"}
-    phone = req.phone.strip()
-    gate = _login_gate(phone)
+        return {"status": "error", "message": "数据库未就绪，请稍后再试" if not english else "Database is not ready."}
+    gate_key = email or phone
+    gate = _login_gate(gate_key)
     if gate:
         return {"status": "error", "message": f"尝试过于频繁，请 {max(gate // 60, 1)} 分钟后再试"}
     db = SessionLocal()
     try:
-        user = db.query(User).filter(User.phone == phone).first()
+        user = None
+        if email:
+            user = db.query(User).filter(User.email == email).first()
+        elif phone:
+            user = db.query(User).filter(User.phone == phone).first()
         if not user or user.is_guest or not verify_password(req.password, user.password_hash):
-            _login_fail(phone)
-            return {"status": "error", "message": "手机号或密码错误"}
-        _login_ok(phone)
+            _login_fail(gate_key)
+            return {"status": "error", "message": "邮箱或密码错误" if email and not english
+                    else ("Email or password is incorrect." if english else "手机号或密码错误")}
+        _login_ok(gate_key)
         log_event(user.client_id, "login")
-        print(f"[auth] 登录成功: {phone[:3]}****{phone[-4:]}", flush=True)
+        print(f"[auth] 登录成功: {user.client_id}", flush=True)
         body = {"status": "success", "token": make_token(user.id),
-                "phone": phone, "client_id": user.client_id}
+                "phone": phone, "email": user.email or "", "client_id": user.client_id}
         body.update(_user_payload(user))
         return body
     finally:
@@ -711,6 +798,7 @@ def auth_guest(req: GuestRequest, request: Request):
             password_hash=hash_password(secrets.token_hex(16)),
             is_guest=1,
             adult_confirmed=1,
+            locale=resolve_locale(req.locale or "") if (req.locale or "").strip() else "",
             guest_expires_at=datetime.datetime.utcnow() + datetime.timedelta(hours=GUEST_TTL_HOURS),
         )
         db.add(user)
@@ -759,6 +847,24 @@ def auth_profile(req: ProfileUpdate, request: Request):
             user.adult_confirmed = 1
         elif req.confirm_adult is False:
             user.adult_confirmed = 0
+        if req.locale is not None:
+            if not (req.locale or "").strip():
+                user.locale = ""
+            else:
+                found = normalize_locale(req.locale)
+                if not found:
+                    return {"status": "error", "code": "LOCALE_UNSUPPORTED",
+                            "message": "locale must be zh-CN or en"}
+                user.locale = found
+        if req.timezone is not None:
+            if not (req.timezone or "").strip():
+                user.timezone = ""
+            else:
+                cleaned = _clean_timezone(req.timezone)
+                if not cleaned:
+                    return {"status": "error", "code": "TIMEZONE_INVALID",
+                            "message": "timezone must be an IANA name such as America/New_York"}
+                user.timezone = cleaned
         if req.clear_emergency_contact:
             user.emergency_name = ""
             user.emergency_phone = ""
@@ -1159,6 +1265,7 @@ class ChatRequest(BaseModel):
     image_data: str = ""  # data:image/...;base64,...，可为空
     cloned_voice: bool = False  # 使用用户复刻的自定义音色
     voice_enabled: bool = True  # False = 纯文字回复，跳过语音合成
+    locale: str = ""  # zh-CN 或 en；空则用账号语言或 Accept-Language
 
 
 class AsrRequest(BaseModel):
@@ -1237,8 +1344,17 @@ def ds_tts_key() -> str:
     return _clean_key(os.getenv("DASHSCOPE_API_KEY"))
 
 
+def dashscope_http_base() -> str:
+    """未设置 DASHSCOPE_HTTP_BASE 时仍是北京域名。换区必须同时换该区的 API Key。"""
+    override = (os.getenv("DASHSCOPE_HTTP_BASE") or "").strip().rstrip("/")
+    if override:
+        return override
+    return "https://dashscope.aliyuncs.com"
+
+
 # ================= 4.4 多模态：图片理解 + 服务端语音识别（百炼兼容端点） =================
-DS_COMPAT_BASE = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+def _ds_compat_base() -> str:
+    return dashscope_http_base() + "/compatible-mode/v1"
 MAX_IMAGE_B64 = 6_000_000   # data URL 字符数上限（约 4MB 原图）
 MAX_AUDIO_B64 = 10_000_000  # qwen3-asr-flash 编码后上限 10MB
 
@@ -1250,7 +1366,7 @@ def ds_vl_describe(image_data_url: str, user_text: str) -> str:
         return ""
     try:
         resp = requests.post(
-            f"{DS_COMPAT_BASE}/chat/completions",
+            f"{_ds_compat_base()}/chat/completions",
             headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
             json={
                 "model": "qwen3-vl-plus",
@@ -1292,7 +1408,7 @@ def ds_asr(audio_data_url: str) -> str:
         raise HTTPException(status_code=413, detail="录音过长，请说短一点")
     try:
         resp = requests.post(
-            f"{DS_COMPAT_BASE}/chat/completions",
+            f"{_ds_compat_base()}/chat/completions",
             headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
             json={
                 "model": "qwen3-asr-flash",
@@ -1336,10 +1452,11 @@ def _ds_tts(text_value: str, full_path: str, voice: str, model: str = "cosyvoice
     if not key or not voice:
         return False
     workspace = (os.getenv("DASHSCOPE_WORKSPACE_ID") or "").strip()
-    if workspace:
+    custom_base = (os.getenv("DASHSCOPE_HTTP_BASE") or "").strip()
+    if workspace and not custom_base:
         url = f"https://{workspace}.cn-beijing.maas.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer"
     else:
-        url = "https://dashscope.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer"
+        url = dashscope_http_base() + "/api/v1/services/audio/tts/SpeechSynthesizer"
     inp = {"text": text_value, "voice": voice, "format": "mp3", "sample_rate": 44100}
     if rate:
         inp["rate"] = float(rate)
@@ -1384,11 +1501,11 @@ def pro_tts_char_limit() -> int:
     return max(0, value)
 
 
-def _read_tts_used(client_id: str):
+def _read_tts_used(client_id: str, tz: str = ""):
     """返回 (period, used_chars)。数据库不可用时返回 None，调用方必须改走 Edge。"""
     if not (DB_READY and SessionLocal and client_id):
         return None
-    period = shanghai_period()
+    period = quota_period(tz)
     db = SessionLocal()
     try:
         row = (db.query(TtsUsage)
@@ -1427,14 +1544,14 @@ def _add_tts_used(client_id: str, period: str, chars: int) -> int:
 
 
 def voice_account_view(client_id: str, is_premium: bool, reason: str = "ok",
-                       engine: str = "edge") -> dict:
-    """给前端的语音额度。免费版 monthly_limit_chars 为 null。"""
-    period = shanghai_period()
+                       engine: str = "edge", tz: str = "") -> dict:
+    """给前端的语音额度。免费版 monthly_limit_chars 为 null。时区空则按上海自然月。"""
+    period = quota_period(tz)
     limit = pro_tts_char_limit() if is_premium else None
     used = 0
     db_ok = True
     if is_premium:
-        state = _read_tts_used(client_id)
+        state = _read_tts_used(client_id, tz)
         if state is None:
             db_ok = False
         else:
@@ -1457,13 +1574,13 @@ def voice_account_view(client_id: str, is_premium: bool, reason: str = "ok",
     }
 
 
-def decide_tts(client_id: str, text: str, is_premium: bool) -> dict:
+def decide_tts(client_id: str, text: str, is_premium: bool, tz: str = "") -> dict:
     """决定这次能不能把字送去付费语音。额度不够整段就不送，也不扣字数。"""
     chars = len(text or "")
-    period = shanghai_period()
+    period = quota_period(tz)
     if not is_premium:
         return {"allow_paid": False, "reason": "free_plan", "period": period, "chars": chars}
-    state = _read_tts_used(client_id)
+    state = _read_tts_used(client_id, tz)
     if state is None:
         return {"allow_paid": False, "reason": "fallback_error", "period": period, "chars": chars}
     period, used = state
@@ -1689,7 +1806,7 @@ def _load_goal_dicts(client_id: str):
 
 def build_system_prompt(char_id: str = DEFAULT_CHAR_ID, user_message: str = "",
                         mode: str = "neutral", client_id: str = "",
-                        crisis_level: str = ""):
+                        crisis_level: str = "", locale: str = "zh-CN"):
     """角色人设 + 目标优先的记忆 + 已确认目标 + 模式姿态"""
     char_config = CHARACTERS.get(char_id, CHARACTERS[DEFAULT_CHAR_ID])
     base = BASE_PROMPT + "\n\n【你的角色（必须始终以这个身份说话）】\n" + char_config["persona"]
@@ -1722,7 +1839,8 @@ def build_system_prompt(char_id: str = DEFAULT_CHAR_ID, user_message: str = "",
     if stance:
         base += "\n\n" + stance
     if crisis_level:
-        base += "\n\n" + crisis_prompt_addendum(crisis_level)
+        base += "\n\n" + crisis_prompt_addendum(crisis_level, locale)
+    base += "\n\n" + locale_prompt(locale)
     base += "\n\n" + EXIT_RULE
     return base
 
@@ -1921,7 +2039,7 @@ def tts_diagnose(request: Request, secret: str = ""):
         try:
             t0 = time.time()
             r = requests.post(
-                "https://dashscope.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer",
+                dashscope_http_base() + "/api/v1/services/audio/tts/SpeechSynthesizer",
                 headers={"Authorization": f"Bearer {k_ds}",
                          "Content-Type": "application/json"},
                 json={"model": "cosyvoice-v2",
@@ -2324,18 +2442,20 @@ def _owned_goal(db, user, goal_id: int):
 
 
 @app.get("/api/product")
-def product_info():
-    """公开的产品说明。不含密钥，供前端展示免责声明和已核实的求助资源。"""
+def product_info(request: Request, locale: str = ""):
+    """公开的产品说明。不含密钥。locale 或 Accept-Language 决定免责声明和求助资源。"""
+    loc = resolve_locale(locale, request.headers.get("accept-language", ""))
     return {
         "status": "success",
         "name": "AI Companion",
         "version": APP_VERSION,
         "positioning": "为职业转型期的人提供的 AI 陪伴：记得住的目标、可核对的记忆、低落时托住。",
-        "disclaimer": DISCLAIMER,
+        "locale": loc,
+        "disclaimer": disclaimer_for_locale(loc),
         "ai_disclosure": AI_DISCLOSURE,
         "can_auto_notify_emergency_contact": False,
-        "auto_notify_reason": CANNOT_NOTIFY,
-        "crisis_resources": CRISIS_RESOURCES,
+        "auto_notify_reason": CANNOT_NOTIFY_EN if loc == "en" else CANNOT_NOTIFY,
+        "crisis_resources": resources_for_locale(loc),
         "free_memory_limit": FREE_MEMORY_LIMIT,
         **price_public_fields(),
         "voice_policy": {
@@ -2343,7 +2463,7 @@ def product_info():
             "pro_engine": "cosyvoice",
             "pro_monthly_limit_chars": pro_tts_char_limit(),
             "clone_requires_pro": True,
-            "period_timezone": "Asia/Shanghai",
+            "period_timezone": "account timezone, otherwise Asia/Shanghai",
         },
         "pro_includes": [
             "不限条数的长期记忆",
@@ -3168,6 +3288,7 @@ def subscription_status(request: Request):
                 user.client_id, premium,
                 reason="free_plan" if not premium else "ok",
                 engine="edge",
+                tz=getattr(user, "timezone", "") or "",
             )}
     if premium and body["voice"]["reason"] != "fallback_error":
         if body["voice"]["remaining_chars"] > 0:
@@ -3211,6 +3332,8 @@ def chat(request: ChatRequest, http_request: Request):
     char_config = CHARACTERS[char_id]
     # 双模式：显式换挡优先，否则按语义+时段自动识别
     mode = detect_mode(request.user_message, request.mode)
+    locale = resolve_locale(
+        request.locale, http_request.headers.get("accept-language", ""), user.locale or "")
     crisis = detect_crisis(request.user_message or "")
 
     # 多模态：图片先经 Qwen-VL 客观描述，人格化回复仍由 DeepSeek 完成
@@ -3272,7 +3395,7 @@ def chat(request: ChatRequest, http_request: Request):
         # 人设 + 目标优先的记忆 + 已确认目标 + 危机协议
         messages = [{"role": "system", "content": build_system_prompt(
             char_id, request.user_message, mode, client_id=cid,
-            crisis_level=crisis["level"] or "")}]
+            crisis_level=crisis["level"] or "", locale=locale)}]
         for record in recent_records:
             # 跳过空内容与每日早安（早安是主动陪伴消息，不当作对话上下文）
             if record.content and not record.content.startswith("【早安】"):
@@ -3321,7 +3444,7 @@ def chat(request: ChatRequest, http_request: Request):
             if not crisis["detected"]:
                 raise
             reply, emotion = "", "caring"
-        reply = finalize_assistant_reply(reply, crisis["level"] or "")
+        reply = finalize_assistant_reply(reply, crisis["level"] or "", locale)
         # 好感度仍返回，避免旧前端缺字段，但不再因聊天加减分
         new_affection = current_affection if current_affection is not None else 50
 
@@ -3335,12 +3458,13 @@ def chat(request: ChatRequest, http_request: Request):
         # voice_enabled=False 时不合成。免费和试用永远不调用 CosyVoice / SiliconFlow。
         audio_url = None
         premium = _premium_user(user)
+        tz = getattr(user, "timezone", "") or ""
         if not request.voice_enabled:
-            voice_info = voice_account_view(cid, premium, reason="tts_disabled", engine="edge")
+            voice_info = voice_account_view(cid, premium, reason="tts_disabled", engine="edge", tz=tz)
         else:
             try:
                 clean_text_for_tts = re.sub(r'\(.*?\)', '', reply).strip()
-                decision = decide_tts(cid, clean_text_for_tts, premium)
+                decision = decide_tts(cid, clean_text_for_tts, premium, tz=tz)
                 audio_filename = f"voice_{char_id}_{int(datetime.datetime.now().timestamp())}.mp3"
                 full_path = os.path.join(AUDIO_DIR, audio_filename)
                 tts_config = dict(char_config)
@@ -3370,19 +3494,19 @@ def chat(request: ChatRequest, http_request: Request):
                 if outcome.get("paid") and outcome.get("ok"):
                     _add_tts_used(cid, decision["period"], len(clean_text_for_tts))
                     voice_info = voice_account_view(
-                        cid, premium, reason="ok", engine="cosyvoice")
+                        cid, premium, reason="ok", engine="cosyvoice", tz=tz)
                 elif outcome.get("attempted_paid") and not outcome.get("paid"):
                     voice_info = voice_account_view(
-                        cid, premium, reason="fallback_error", engine="edge")
+                        cid, premium, reason="fallback_error", engine="edge", tz=tz)
                 else:
                     voice_info = voice_account_view(
-                        cid, premium, reason=decision["reason"], engine="edge")
+                        cid, premium, reason=decision["reason"], engine="edge", tz=tz)
                 if outcome.get("ok") and os.path.exists(full_path):
                     audio_url = f"/api/audio/{audio_filename}"
             except Exception as tts_err:
                 print(f"[chat] TTS 生成失败（不影响回复）: {tts_err}", flush=True)
                 voice_info = voice_account_view(
-                    cid, premium, reason="fallback_error", engine="edge")
+                    cid, premium, reason="fallback_error", engine="edge", tz=tz)
 
         # 危机内容不进入自动记忆。其余抽取仍不阻塞响应。
         if not crisis["detected"]:
@@ -3404,14 +3528,15 @@ def chat(request: ChatRequest, http_request: Request):
             "mode": mode,
             "voice": voice_info,
             "goal_proposals": proposals,
-            "crisis": build_crisis_payload(crisis, _contact_view(user)),
+            "crisis": build_crisis_payload(crisis, _contact_view(user), locale),
             "compliance": {
                 "adult_confirmed": _as_bool_or_none(user.adult_confirmed),
                 "needs_adult_confirm": user.adult_confirmed is None,
                 "is_guest": bool(user.is_guest),
+                "locale": locale,
                 "ai_disclosure": AI_DISCLOSURE,
             },
-            "disclaimer": DISCLAIMER,
+            "disclaimer": disclaimer_for_locale(locale),
         }
     except Exception as e:
         if db:
@@ -3445,8 +3570,11 @@ def api_voice_clone(request: CloneRequest, http_request: Request):
     if len(request.audio) > 14_000_000:
         raise HTTPException(status_code=413, detail="录音太大，请控制在 30 秒内")
     workspace = (os.getenv("DASHSCOPE_WORKSPACE_ID") or "").strip()
-    base = (f"https://{workspace}.cn-beijing.maas.aliyuncs.com/api/v1" if workspace
-            else "https://dashscope.aliyuncs.com/api/v1")
+    custom_base = (os.getenv("DASHSCOPE_HTTP_BASE") or "").strip()
+    if workspace and not custom_base:
+        base = f"https://{workspace}.cn-beijing.maas.aliyuncs.com/api/v1"
+    else:
+        base = dashscope_http_base() + "/api/v1"
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
     prefix = re.sub(r'[^a-zA-Z0-9]', '', cid)[:10] or "voice"
     try:

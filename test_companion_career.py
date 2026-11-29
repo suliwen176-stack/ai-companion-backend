@@ -11,6 +11,8 @@ from companion_career import (
     finalize_assistant_reply,
     normalize_goal_proposal,
     ops_secret_ok,
+    quota_period,
+    resources_for_locale,
     select_memories_for_prompt,
     shanghai_period,
     should_expose_docs,
@@ -39,8 +41,10 @@ class CrisisTests(unittest.TestCase):
             "想死你了，这需求又改",
             "项目崩溃了，得复盘",
             "系统崩溃了，明天复盘",
+            "I want to quit this job and change careers",
         )
         self.assertEqual(detect_crisis("我今天崩溃了")["level"], "distress")
+        self.assertEqual(detect_crisis("I want to kill myself")["level"], "acute")
         for text in samples:
             found = detect_crisis(text)
             self.assertFalse(found["detected"], text)
@@ -129,6 +133,21 @@ class SurfaceTests(unittest.TestCase):
         self.assertIn("https://ai-companion-ivory-two.vercel.app", origins)
         self.assertIn("http://localhost:3000", origins)
         self.assertNotIn("*", origins)
+
+    def test_english_crisis_resources_omit_china_numbers(self):
+        phones = [item.get("phone") or "" for item in resources_for_locale("en")]
+        self.assertNotIn("12356", phones)
+        self.assertNotIn("010-82951332", phones)
+        urls = " ".join(item.get("url") or "" for item in resources_for_locale("en"))
+        self.assertIn("https://findahelpline.com/i/iasp", urls)
+        self.assertIn("https://www.iasp.info/suicidalthoughts/", urls)
+        self.assertIn("12356", [item.get("phone") for item in resources_for_locale("zh-CN")])
+
+    def test_quota_month_uses_account_timezone(self):
+        moment = datetime(2026, 4, 1, 3, 30, tzinfo=timezone.utc)
+        self.assertEqual(quota_period("Asia/Shanghai", moment), "2026-04")
+        self.assertEqual(quota_period("America/New_York", moment), "2026-03")
+        self.assertEqual(quota_period("Not/AZone", moment), "2026-04")
 
     def test_shanghai_month_rolls_at_beijing_midnight(self):
         still_march = datetime(2026, 3, 31, 15, 30, tzinfo=timezone.utc)
