@@ -1,6 +1,6 @@
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel
 import os
 import asyncio
@@ -23,7 +23,7 @@ from typing import Optional
 from openai import OpenAI
 from dotenv import load_dotenv
 
-from sqlalchemy import create_engine, Column, Integer, String, Text, DateTime, text, func
+from sqlalchemy import UniqueConstraint, create_engine, Column, Integer, String, Text, DateTime, text, func
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 from companion_career import (
@@ -31,6 +31,7 @@ from companion_career import (
     CANNOT_NOTIFY,
     CRISIS_RESOURCES,
     DEFAULT_FREE_MEMORY_LIMIT,
+    DEFAULT_PRO_TTS_CHAR_LIMIT,
     DISCLAIMER,
     FREE_ACTIVE_GOAL_LIMIT,
     FREE_EXPORT_MESSAGES,
@@ -41,7 +42,11 @@ from companion_career import (
     PRO_ACTIVE_GOAL_LIMIT,
     PRO_EXPORT_MESSAGES,
     PRO_LOOKBACK_DAYS,
+    PRO_PRICE_AMOUNT,
+    PRO_PRICE_CURRENCY,
     PRO_PRICE_LABEL,
+    PRO_PRICE_PERIOD,
+    STRIPE_CNY_UNIT_AMOUNT,
     EXIT_RULE,
     build_cors_origins,
     build_crisis_payload,
@@ -53,8 +58,11 @@ from companion_career import (
     normalize_goal_proposal,
     ops_secret_ok,
     render_export_markdown,
+    price_public_fields,
     select_memories_for_prompt,
+    shanghai_period,
     should_expose_docs,
+    stripe_price_matches_cny,
     validate_emergency_contact,
 )
 
@@ -238,6 +246,19 @@ class VoiceProfile(Base):
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
 
 
+class TtsUsage(Base):
+    """Pro 的 CosyVoice / SiliconFlow 字数。按上海时区自然月重置，不是滚动 30 天。"""
+    __tablename__ = "tts_usage"
+    __table_args__ = (
+        UniqueConstraint("client_id", "period", name="uq_tts_client_period"),
+    )
+    id = Column(Integer, primary_key=True, index=True)
+    client_id = Column(String, index=True, nullable=False)
+    period = Column(String, index=True, nullable=False)
+    used_chars = Column(Integer, default=0)
+    updated_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
 # 不再播种虚构履历（红茶、FastAPI 等）。记忆必须是这个用户自己的事实。
 SEED_MEMORIES = []
 
@@ -375,6 +396,21 @@ def _user_payload(user) -> dict:
         "disclaimer": DISCLAIMER,
         "ai_disclosure": AI_DISCLOSURE,
     }
+    premium = _premium_user(user)
+    voice = voice_account_view(
+        user.client_id, premium,
+        reason="free_plan" if not premium else "ok",
+        engine="edge",
+    )
+    if premium and voice["reason"] != "fallback_error":
+        if voice["remaining_chars"] > 0:
+            voice["engine"] = "cosyvoice"
+            voice["reason"] = "ok"
+        else:
+            voice["engine"] = "edge"
+            voice["reason"] = "quota_exhausted"
+    payload["voice"] = voice
+    payload.update(price_public_fields())
     return payload
 
 
@@ -393,6 +429,7 @@ def _delete_client_data(db, client_id: str):
     counts["subscriptions"] = db.query(ProSubscription).filter(
         ProSubscription.client_id == client_id).delete()
     counts["events"] = db.query(EventLog).filter(EventLog.client_id == client_id).delete()
+    counts["tts_usage"] = db.query(TtsUsage).filter(TtsUsage.client_id == client_id).delete()
     return counts
 
 
@@ -1337,12 +1374,126 @@ def _ds_tts(text_value: str, full_path: str, voice: str, model: str = "cosyvoice
         return False
 
 
+def pro_tts_char_limit() -> int:
+    """Pro 每月可送去 CosyVoice 的字数。环境变量可改，不必发版。"""
+    raw = (os.getenv("PRO_TTS_CHAR_LIMIT") or "").strip()
+    try:
+        value = int(raw) if raw else DEFAULT_PRO_TTS_CHAR_LIMIT
+    except ValueError:
+        value = DEFAULT_PRO_TTS_CHAR_LIMIT
+    return max(0, value)
+
+
+def _read_tts_used(client_id: str):
+    """返回 (period, used_chars)。数据库不可用时返回 None，调用方必须改走 Edge。"""
+    if not (DB_READY and SessionLocal and client_id):
+        return None
+    period = shanghai_period()
+    db = SessionLocal()
+    try:
+        row = (db.query(TtsUsage)
+               .filter(TtsUsage.client_id == client_id, TtsUsage.period == period)
+               .first())
+        return period, int(row.used_chars or 0) if row else 0
+    except Exception:
+        print("[tts] 读取字数失败，付费语音关闭", flush=True)
+        return None
+    finally:
+        db.close()
+
+
+def _add_tts_used(client_id: str, period: str, chars: int) -> int:
+    """只在付费合成成功之后累加。失败不记。"""
+    if not chars or not period or not (DB_READY and SessionLocal and client_id):
+        return 0
+    db = SessionLocal()
+    try:
+        row = (db.query(TtsUsage)
+               .filter(TtsUsage.client_id == client_id, TtsUsage.period == period)
+               .first())
+        if not row:
+            row = TtsUsage(client_id=client_id, period=period, used_chars=0)
+            db.add(row)
+        row.used_chars = int(row.used_chars or 0) + int(chars)
+        row.updated_at = datetime.datetime.utcnow()
+        db.commit()
+        return int(row.used_chars)
+    except Exception:
+        db.rollback()
+        print("[tts] 字数写入失败", flush=True)
+        return 0
+    finally:
+        db.close()
+
+
+def voice_account_view(client_id: str, is_premium: bool, reason: str = "ok",
+                       engine: str = "edge") -> dict:
+    """给前端的语音额度。免费版 monthly_limit_chars 为 null。"""
+    period = shanghai_period()
+    limit = pro_tts_char_limit() if is_premium else None
+    used = 0
+    db_ok = True
+    if is_premium:
+        state = _read_tts_used(client_id)
+        if state is None:
+            db_ok = False
+        else:
+            period, used = state
+    remaining = max(0, limit - used) if (is_premium and db_ok and limit is not None) else 0
+    if is_premium and not db_ok:
+        reason = "fallback_error"
+        engine = "edge"
+    if engine not in ("cosyvoice", "edge"):
+        engine = "edge"
+    return {
+        "engine": engine,
+        "reason": reason,
+        "is_pro": bool(is_premium),
+        "monthly_limit_chars": limit,
+        "used_chars": used if is_premium and db_ok else 0,
+        "remaining_chars": remaining,
+        "period": period,
+        "cloned_allowed": bool(is_premium and db_ok and remaining > 0),
+    }
+
+
+def decide_tts(client_id: str, text: str, is_premium: bool) -> dict:
+    """决定这次能不能把字送去付费语音。额度不够整段就不送，也不扣字数。"""
+    chars = len(text or "")
+    period = shanghai_period()
+    if not is_premium:
+        return {"allow_paid": False, "reason": "free_plan", "period": period, "chars": chars}
+    state = _read_tts_used(client_id)
+    if state is None:
+        return {"allow_paid": False, "reason": "fallback_error", "period": period, "chars": chars}
+    period, used = state
+    remaining = max(0, pro_tts_char_limit() - used)
+    if chars <= 0:
+        return {"allow_paid": False, "reason": "ok", "period": period, "chars": 0}
+    if remaining <= 0 or chars > remaining:
+        return {"allow_paid": False, "reason": "quota_exhausted", "period": period, "chars": chars}
+    return {"allow_paid": True, "reason": "ok", "period": period, "chars": chars}
+
+
+def _edge_tts_save(text_value: str, filename: str, voice: str, rate: str, pitch: str):
+    async def _generate():
+        communicate = edge_tts.Communicate(
+            text_value, voice, rate=rate or "+0%", pitch=pitch or "+0Hz")
+        await communicate.save(filename)
+    asyncio.run(_generate())
+
+
 def run_tts_in_thread(text_value, filename, char_config, variant="main",
-                      voice_override=None, rate_scale=1.0):
-    """引擎优先级：百炼 CosyVoice（含复刻音色）> Edge-TTS（免费兜底）"""
+                      voice_override=None, rate_scale=1.0, allow_paid=True):
+    """付费路径：百炼 CosyVoice（含复刻）或已开启的 SiliconFlow。否则只用 Edge-TTS。
+
+    allow_paid 为 False 时不会请求 CosyVoice / SiliconFlow。
+    返回 engine=cosyvoice|edge，paid 表示这次确实走了付费引擎。
+    """
+    outcome = {"engine": "edge", "ok": False, "paid": False, "attempted_paid": False}
+
     def target():
         if voice_override:
-            # 复刻音色绑定在 cosyvoice-v2，不支持音调微调；语速仍可调（哄睡放慢）
             ds_voice = voice_override
             ds_model = "cosyvoice-v2"
             base_rate = char_config.get("ds_rate")
@@ -1359,29 +1510,49 @@ def run_tts_in_thread(text_value, filename, char_config, variant="main",
                 ds_rate = ds_rate * rate_scale
             ds_pitch = char_config.get("ds_pitch")
             ds_volume = char_config.get("ds_volume")
+        if allow_paid and (ds_voice or sf_tts_enabled()):
+            outcome["attempted_paid"] = True
+            try:
+                if ds_voice and _ds_tts(text_value, filename, ds_voice,
+                                        ds_model, ds_rate, ds_pitch, ds_volume):
+                    outcome.update(engine="cosyvoice", ok=True, paid=True)
+                    return
+            except Exception as e:
+                print(f"[tts] DashScope 异常: {e}", flush=True)
+            try:
+                if sf_tts_enabled() and _sf_tts(text_value, filename, char_config):
+                    outcome.update(engine="cosyvoice", ok=True, paid=True)
+                    return
+            except Exception as e:
+                print(f"[tts] SiliconFlow 异常: {e}", flush=True)
         try:
-            if ds_voice and _ds_tts(text_value, filename, ds_voice,
-                    ds_model, ds_rate, ds_pitch, ds_volume):
-                return
-        except Exception as e:
-            print(f"[tts] DashScope 异常: {e}", flush=True)
-        try:
-            if sf_tts_enabled() and _sf_tts(text_value, filename, char_config):
-                return
-        except Exception as e:
-            print(f"[tts] SiliconFlow 异常: {e}", flush=True)
-        async def _generate():
             edge_rate = char_config.get("rate", "+0%")
             if rate_scale != 1.0:
                 edge_rate = _edge_slow(edge_rate, -10 if rate_scale < 1 else 10)
-            communicate = edge_tts.Communicate(text_value, char_config["voice"],
-                                               rate=edge_rate,
-                                               pitch=char_config.get("pitch", "+0Hz"))
-            await communicate.save(filename)
-        asyncio.run(_generate())
+            _edge_tts_save(text_value, filename, char_config["voice"], edge_rate,
+                           char_config.get("pitch", "+0Hz"))
+            outcome.update(engine="edge", ok=True, paid=False)
+        except Exception as e:
+            print(f"[tts] Edge-TTS 失败: {type(e).__name__}: {e}", flush=True)
+            outcome.update(engine="edge", ok=False, paid=False)
+
     thread = threading.Thread(target=target, daemon=True)
     thread.start()
     thread.join()
+    return outcome
+
+
+def _premium_user(user) -> bool:
+    return bool(user and is_pro(user.client_id) and not user.is_guest)
+
+
+def _pro_required(feature: str = "声音复刻和 CosyVoice"):
+    return JSONResponse(status_code=403, content={
+        "status": "error",
+        "code": "PRO_REQUIRED",
+        "message": f"{feature}是 Pro（{PRO_PRICE_LABEL}）功能。免费版和试用只用系统语音。",
+        "pro_price": PRO_PRICE_LABEL,
+    })
 
 
 # ================= 2.5 敏感信息过滤（隐私保护层） =================
@@ -2166,12 +2337,19 @@ def product_info():
         "auto_notify_reason": CANNOT_NOTIFY,
         "crisis_resources": CRISIS_RESOURCES,
         "free_memory_limit": FREE_MEMORY_LIMIT,
-        "pro_price": PRO_PRICE_LABEL,
+        **price_public_fields(),
+        "voice_policy": {
+            "free_engine": "edge",
+            "pro_engine": "cosyvoice",
+            "pro_monthly_limit_chars": pro_tts_char_limit(),
+            "clone_requires_pro": True,
+            "period_timezone": "Asia/Shanghai",
+        },
         "pro_includes": [
             "不限条数的长期记忆",
             f"最长 {PRO_LOOKBACK_DAYS} 天的目标回顾",
             "更完整的对话导出",
-            "声音与角色仍然可用",
+            f"每月 {pro_tts_char_limit()} 字 CosyVoice，用完后当月改用系统语音",
         ],
         "not_included": ["成人内容", "抽卡", "角色市场", "广告"],
         "docs_enabled": bool(_DOCS_ON),
@@ -2909,6 +3087,21 @@ def create_checkout_session(req: CheckoutRequest):
     if not req.client_id:
         return {"status": "error", "message": "缺少 client_id"}
     try:
+        # 密钥存在时先核对价格。不一致就拒绝，避免界面写 ¥39.9 却按旧价格扣款。
+        price = stripe.Price.retrieve(STRIPE_PRICE_ID)
+        currency = price.get("currency") if isinstance(price, dict) else getattr(price, "currency", None)
+        unit_amount = price.get("unit_amount") if isinstance(price, dict) else getattr(price, "unit_amount", None)
+        if not stripe_price_matches_cny(currency, unit_amount):
+            return {
+                "status": "error",
+                "code": "PRICE_MISMATCH",
+                "message": (
+                    f"界面价格是 {PRO_PRICE_LABEL}。请在 Stripe 新建每月循环价格："
+                    f"currency=cny，unit_amount={STRIPE_CNY_UNIT_AMOUNT}（39.90 元），"
+                    "然后把这个 price_... 填进 STRIPE_PRICE_ID。当前价格不一致，已拒绝结账。"
+                ),
+                **price_public_fields(),
+            }
         session = stripe.checkout.Session.create(
             mode="subscription",
             line_items=[{"price": STRIPE_PRICE_ID, "quantity": 1}],
@@ -2960,7 +3153,8 @@ async def stripe_webhook(request: Request):
 def subscription_status(request: Request):
     user = require_user(request)
     pro = is_pro(user.client_id)
-    return {"status": "success", "is_pro": pro,
+    premium = pro and not user.is_guest
+    body = {"status": "success", "is_pro": pro,
             "plan": "pro" if pro else "free",
             "price": PRO_PRICE_LABEL,
             "stripe_configured": stripe_ready(),
@@ -2968,8 +3162,22 @@ def subscription_status(request: Request):
             "free_memory_limit": FREE_MEMORY_LIMIT,
             "pro_note": (
                 f"Pro（{PRO_PRICE_LABEL}）不限记忆条数，目标回顾最长 {PRO_LOOKBACK_DAYS} 天，"
-                "并导出更完整的对话。免费版记忆上限见 free_memory_limit。"
+                f"每月 {pro_tts_char_limit()} 字 CosyVoice，并导出更完整的对话。"
+                "免费版记忆上限见 free_memory_limit，语音只用系统语音。"
+            ),
+            "voice": voice_account_view(
+                user.client_id, premium,
+                reason="free_plan" if not premium else "ok",
+                engine="edge",
             )}
+    if premium and body["voice"]["reason"] != "fallback_error":
+        if body["voice"]["remaining_chars"] > 0:
+            body["voice"]["engine"] = "cosyvoice"
+        else:
+            body["voice"]["reason"] = "quota_exhausted"
+            body["voice"]["engine"] = "edge"
+    body.update(price_public_fields())
+    return body
 
 
 def dispatch_tool(name: str, args: dict, proposals: list) -> str:
@@ -3125,21 +3333,23 @@ def chat(request: ChatRequest, http_request: Request):
             db.add(ai_msg)
             db.commit()
 
-        # 语音合成失败不影响聊天与持久化；托底/哄睡模式放慢语速；用户可切换复刻音色
-        # 用户关闭声音（voice_enabled=False）时直接跳过合成，省配额也加快响应
+        # voice_enabled=False 时不合成。免费和试用永远不调用 CosyVoice / SiliconFlow。
         audio_url = None
-        if request.voice_enabled:
+        premium = _premium_user(user)
+        if not request.voice_enabled:
+            voice_info = voice_account_view(cid, premium, reason="tts_disabled", engine="edge")
+        else:
             try:
                 clean_text_for_tts = re.sub(r'\(.*?\)', '', reply).strip()
+                decision = decide_tts(cid, clean_text_for_tts, premium)
                 audio_filename = f"voice_{char_id}_{int(datetime.datetime.now().timestamp())}.mp3"
                 full_path = os.path.join(AUDIO_DIR, audio_filename)
                 tts_config = dict(char_config)
                 voice_override = None
-                if request.cloned_voice and cid:
+                # 只有付费额度够，才允许复刻音色；否则不能假装还是克隆声
+                if decision["allow_paid"] and request.cloned_voice and cid:
                     voice_override = get_cloned_voice(cid)
                 if voice_override:
-                    # 复刻音色天然比预置音色语速慢、连贯性弱（短样本克隆的固有特性）：
-                    # 放慢幅度减半，常态下还略微提速，避免"太慢、不连贯、不像正常人"
                     if mode == "story":
                         tts_config["ds_rate"] = (char_config.get("ds_rate") or 1.0) * 0.95
                     elif mode == "hold":
@@ -3152,12 +3362,28 @@ def chat(request: ChatRequest, http_request: Request):
                 elif mode == "story":
                     tts_config["ds_rate"] = (char_config.get("ds_rate") or 1.0) * 0.85
                     tts_config["rate"] = _edge_slow(char_config.get("rate"), -10)
-                run_tts_in_thread(clean_text_for_tts, full_path, tts_config, request.voice_variant,
-                                  voice_override=voice_override or None)
-                if os.path.exists(full_path):
+                outcome = {"engine": "edge", "ok": False, "paid": False, "attempted_paid": False}
+                if clean_text_for_tts:
+                    outcome = run_tts_in_thread(
+                        clean_text_for_tts, full_path, tts_config, request.voice_variant,
+                        voice_override=voice_override or None,
+                        allow_paid=decision["allow_paid"])
+                if outcome.get("paid") and outcome.get("ok"):
+                    _add_tts_used(cid, decision["period"], len(clean_text_for_tts))
+                    voice_info = voice_account_view(
+                        cid, premium, reason="ok", engine="cosyvoice")
+                elif outcome.get("attempted_paid") and not outcome.get("paid"):
+                    voice_info = voice_account_view(
+                        cid, premium, reason="fallback_error", engine="edge")
+                else:
+                    voice_info = voice_account_view(
+                        cid, premium, reason=decision["reason"], engine="edge")
+                if outcome.get("ok") and os.path.exists(full_path):
                     audio_url = f"/api/audio/{audio_filename}"
             except Exception as tts_err:
                 print(f"[chat] TTS 生成失败（不影响回复）: {tts_err}", flush=True)
+                voice_info = voice_account_view(
+                    cid, premium, reason="fallback_error", engine="edge")
 
         # 危机内容不进入自动记忆。其余抽取仍不阻塞响应。
         if not crisis["detected"]:
@@ -3175,8 +3401,9 @@ def chat(request: ChatRequest, http_request: Request):
             "audio_url": audio_url,
             "affection": new_affection,
             "db_persisted": bool(db),
-            "is_pro": is_pro(cid),
+            "is_pro": premium,
             "mode": mode,
+            "voice": voice_info,
             "goal_proposals": proposals,
             "crisis": build_crisis_payload(crisis, _contact_view(user)),
             "compliance": {
@@ -3206,8 +3433,10 @@ def api_asr(request: AsrRequest):
 
 @app.post("/api/voice-clone")
 def api_voice_clone(request: CloneRequest, http_request: Request):
-    """声音复刻：10-20 秒清晰人声样本 → 自定义音色（约 10-20 秒完成，创建免费）"""
+    """声音复刻仅 Pro。免费和试用不会向百炼创建音色。"""
     user = require_user(http_request)
+    if not _premium_user(user):
+        return _pro_required("声音复刻和 CosyVoice")
     cid = user.client_id
     key = ds_tts_key()
     if not key:
@@ -3286,36 +3515,63 @@ def list_characters():
     ]}
 
 
+def _preview_user(request: Request):
+    """没带登录头就当免费用户。带了无效 token 则 401，避免把 Pro 误降级。"""
+    if not (request.headers.get("Authorization") or "").startswith("Bearer "):
+        return None
+    return require_user(request)
+
+
 @app.get("/api/voice-preview/{char_id}")
-def voice_preview(char_id: str, variant: str = "main", client_id: str = ""):
-    """按角色音色合成一句试听语音（同步生成，约 2-4 秒）"""
+def voice_preview(char_id: str, request: Request, variant: str = "main", client_id: str = ""):
+    """试听。未登录、免费、试用只用 Edge。Pro 在额度内才用 CosyVoice。"""
     config = CHARACTERS.get(char_id)
     if not config:
         return {"status": "error", "message": "角色不存在"}
-    # 缓存键绑定当前 API key 指纹：换 key / 修好 key 后自动重新合成，
-    # 避免「百炼失败回退 Edge 的旧音频」被当成百炼结果长期缓存。
-    key_fp = hashlib.md5((ds_tts_key() + "|" + sf_tts_key() + "|v3-career").encode()).hexdigest()[:8]
+    user = _preview_user(request)
+    premium = _premium_user(user) if user else False
+    owner_id = user.client_id if user else ""
+    key_fp = hashlib.md5((ds_tts_key() + "|" + sf_tts_key() + "|v4-voice-plan").encode()).hexdigest()[:8]
     voice_override = None
     if variant == "clone":
-        voice_override = get_cloned_voice(client_id)
+        if not premium:
+            return _pro_required("复刻音色试听")
+        voice_override = get_cloned_voice(owner_id)
         if not voice_override:
             return {"status": "error", "message": "还没有你的复刻音色，先去录一段"}
         vtag = "clone"
     else:
         vtag = variant if variant in ("main", "alt") else "main"
-    filename = f"preview_{char_id}_{vtag}_{key_fp}.mp3"
+    text = config["preview"]
+    decision = decide_tts(owner_id or "anonymous", text, premium and bool(owner_id))
+    engine_tag = "paid" if decision["allow_paid"] else "edge"
+    filename = f"preview_{char_id}_{vtag}_{engine_tag}_{key_fp}.mp3"
     full_path = os.path.join(AUDIO_DIR, filename)
+    edge_path = os.path.join(AUDIO_DIR, f"preview_{char_id}_{vtag}_edge_{key_fp}.mp3")
     try:
-        if not os.path.isfile(full_path):
-            preview_config = config
-            if voice_override:
-                # 复刻音色天然偏慢，试听时与聊天保持一致：常态略微提速
-                preview_config = dict(config)
-                preview_config["ds_rate"] = 1.05
-            run_tts_in_thread(config["preview"], full_path, preview_config, vtag,
-                              voice_override=voice_override)
-        if os.path.isfile(full_path):
-            return FileResponse(full_path, media_type="audio/mpeg")
+        if decision["allow_paid"] and os.path.isfile(full_path):
+            return FileResponse(full_path, media_type="audio/mpeg", headers={
+                "X-Voice-Engine": "cosyvoice", "X-Voice-Reason": "ok"})
+        if not decision["allow_paid"] and os.path.isfile(edge_path):
+            return FileResponse(edge_path, media_type="audio/mpeg", headers={
+                "X-Voice-Engine": "edge", "X-Voice-Reason": decision["reason"]})
+        preview_config = dict(config)
+        if voice_override:
+            preview_config["ds_rate"] = 1.05
+        outcome = run_tts_in_thread(
+            text, full_path, preview_config, vtag,
+            voice_override=voice_override, allow_paid=decision["allow_paid"])
+        if outcome.get("paid") and outcome.get("ok"):
+            _add_tts_used(owner_id, decision["period"], len(text))
+            return FileResponse(full_path, media_type="audio/mpeg", headers={
+                "X-Voice-Engine": "cosyvoice", "X-Voice-Reason": "ok"})
+        if outcome.get("ok"):
+            if full_path != edge_path and os.path.isfile(full_path):
+                os.replace(full_path, edge_path)
+            reason = "fallback_error" if outcome.get("attempted_paid") else decision["reason"]
+            if os.path.isfile(edge_path):
+                return FileResponse(edge_path, media_type="audio/mpeg", headers={
+                    "X-Voice-Engine": "edge", "X-Voice-Reason": reason})
     except Exception as e:
         print(f"[voice-preview] 生成失败: {e}", flush=True)
     return {"status": "error", "message": "试听生成失败"}
@@ -3330,15 +3586,30 @@ class AuditionRequest(BaseModel):
 
 
 @app.post("/api/tts-audition")
-def tts_audition(req: AuditionRequest):
-    """按任意百炼音色合成试听片段，用于音色选型（参数组合做缓存键）"""
+def tts_audition(req: AuditionRequest, request: Request):
+    """百炼音色选型。免费和试用直接拒绝，避免消耗 CosyVoice。"""
+    user = require_user(request)
+    if not _premium_user(user):
+        return _pro_required("CosyVoice 试听")
     if not ds_tts_key():
         return {"status": "error", "message": "DASHSCOPE_API_KEY 未配置"}
     text = (req.text or "").strip() or "这件事你心里早就有答案了，只是缺人替你把最后一层窗户纸捅破。说吧，我听着。"
+    decision = decide_tts(user.client_id, text, True)
+    if not decision["allow_paid"]:
+        return {
+            "status": "error",
+            "code": "QUOTA_EXHAUSTED" if decision["reason"] == "quota_exhausted" else "TTS_UNAVAILABLE",
+            "message": "本月 CosyVoice 额度不够这条试听，没有调用付费语音。",
+            "voice": voice_account_view(user.client_id, True, reason=decision["reason"], engine="edge"),
+        }
     tag = hashlib.md5(f"{req.voice}|{req.model}|{req.rate}|{req.pitch}|{text}".encode()).hexdigest()[:12]
     full_path = os.path.join(AUDIO_DIR, f"audition_{tag}.mp3")
     if not os.path.isfile(full_path):
         ok = _ds_tts(text, full_path, req.voice, req.model, req.rate, req.pitch)
         if not ok:
-            return {"status": "error", "message": f"音色 {req.voice}（{req.model}）合成失败，可能该音色不支持此模型"}
-    return FileResponse(full_path, media_type="audio/mpeg")
+            return {"status": "error", "code": "TTS_FAILED",
+                    "message": f"音色 {req.voice}（{req.model}）合成失败，可能该音色不支持此模型",
+                    "voice": voice_account_view(user.client_id, True, reason="fallback_error", engine="edge")}
+        _add_tts_used(user.client_id, decision["period"], len(text))
+    return FileResponse(full_path, media_type="audio/mpeg", headers={
+        "X-Voice-Engine": "cosyvoice", "X-Voice-Reason": "ok"})

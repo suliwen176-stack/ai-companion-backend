@@ -4,9 +4,18 @@
 """
 import hmac
 import re
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
-# 收费金额保持现有 Stripe 价格，不在这里改价
-PRO_PRICE_LABEL = "$7.99/月"
+# 界面标价。结账金额只认环境变量里的 STRIPE_PRICE_ID，这里不写死 price id。
+PRO_PRICE_LABEL = "¥39.9/月"
+PRO_PRICE_AMOUNT = 39.9
+PRO_PRICE_CURRENCY = "CNY"
+PRO_PRICE_PERIOD = "month"
+# CNY 保留两位小数，¥39.90 = 3990。
+STRIPE_CNY_UNIT_AMOUNT = 3990
+DEFAULT_PRO_TTS_CHAR_LIMIT = 100000
+SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 DISCLAIMER = (
     "我是 AI 陪伴，不是心理咨询师或心理治疗，不是职业中介或猎头，也不是真人。"
     "目标进度和记忆要经你确认才算数。你随时可以离开，不需要解释，我也不会挽留。"
@@ -547,6 +556,35 @@ def render_export_markdown(payload: dict) -> str:
         lines.append("对话没有全部导出。Pro 可导出更长的历史。")
     lines.append("")
     return "\n".join(lines)
+
+
+def shanghai_period(moment=None) -> str:
+    """上海时区的自然月，格式 YYYY-MM。无时区的时间按 UTC 理解。"""
+    if moment is None:
+        local = datetime.now(SHANGHAI_TZ)
+    elif getattr(moment, "tzinfo", None) is None:
+        local = moment.replace(tzinfo=timezone.utc).astimezone(SHANGHAI_TZ)
+    else:
+        local = moment.astimezone(SHANGHAI_TZ)
+    return f"{local.year:04d}-{local.month:02d}"
+
+
+def stripe_price_matches_cny(currency, unit_amount) -> bool:
+    """是否为每月 ¥39.90 的人民币价格。CNY 两位小数，unit_amount 为 3990。"""
+    try:
+        amount = int(unit_amount)
+    except (TypeError, ValueError):
+        return False
+    return str(currency or "").strip().lower() == "cny" and amount == STRIPE_CNY_UNIT_AMOUNT
+
+
+def price_public_fields() -> dict:
+    return {
+        "pro_price": PRO_PRICE_LABEL,
+        "pro_price_amount": PRO_PRICE_AMOUNT,
+        "pro_price_currency": PRO_PRICE_CURRENCY,
+        "pro_price_period": PRO_PRICE_PERIOD,
+    }
 
 
 def _clip_progress(value):

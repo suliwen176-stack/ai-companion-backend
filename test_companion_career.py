@@ -1,7 +1,9 @@
 """职业转型陪伴的纯函数测试：不连数据库，不调用模型。"""
 import unittest
+from datetime import datetime, timezone
 
 from companion_career import (
+    PRO_PRICE_LABEL,
     build_cors_origins,
     build_crisis_payload,
     build_lookback_narrative,
@@ -10,7 +12,9 @@ from companion_career import (
     normalize_goal_proposal,
     ops_secret_ok,
     select_memories_for_prompt,
+    shanghai_period,
     should_expose_docs,
+    stripe_price_matches_cny,
     validate_emergency_contact,
 )
 
@@ -125,6 +129,20 @@ class SurfaceTests(unittest.TestCase):
         self.assertIn("https://ai-companion-ivory-two.vercel.app", origins)
         self.assertIn("http://localhost:3000", origins)
         self.assertNotIn("*", origins)
+
+    def test_shanghai_month_rolls_at_beijing_midnight(self):
+        still_march = datetime(2026, 3, 31, 15, 30, tzinfo=timezone.utc)
+        april = datetime(2026, 3, 31, 16, 30, tzinfo=timezone.utc)
+        self.assertEqual(shanghai_period(still_march), "2026-03")
+        self.assertEqual(shanghai_period(april), "2026-04")
+
+    def test_display_price_and_stripe_unit(self):
+        self.assertEqual(PRO_PRICE_LABEL, "¥39.9/月")
+        self.assertTrue(stripe_price_matches_cny("cny", 3990))
+        self.assertTrue(stripe_price_matches_cny("CNY", "3990"))
+        self.assertFalse(stripe_price_matches_cny("usd", 799))
+        self.assertFalse(stripe_price_matches_cny("cny", 40))
+        self.assertFalse(stripe_price_matches_cny("cny", 39900))
 
     def test_empty_secret_never_passes(self):
         self.assertFalse(ops_secret_ok("", "expected"))

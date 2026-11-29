@@ -73,7 +73,12 @@ class CompanionApiTests(unittest.TestCase):
     def test_product_card_is_public_and_honest(self):
         body = self.client.get("/api/product").json()
         self.assertIn("职业转型", body["positioning"])
-        self.assertEqual(body["pro_price"], "$7.99/月")
+        self.assertEqual(body["pro_price"], "¥39.9/月")
+        self.assertEqual(body["pro_price_amount"], 39.9)
+        self.assertEqual(body["pro_price_currency"], "CNY")
+        self.assertEqual(body["pro_price_period"], "month")
+        self.assertEqual(body["voice_policy"]["free_engine"], "edge")
+        self.assertEqual(body["voice_policy"]["pro_monthly_limit_chars"], 100000)
         self.assertFalse(body["can_auto_notify_emergency_contact"])
         phones = [item["phone"] for item in body["crisis_resources"]]
         self.assertIn("12356", phones)
@@ -154,7 +159,7 @@ class CompanionApiTests(unittest.TestCase):
         listed = self.client.get("/api/memories", headers=headers).json()
         self.assertEqual(listed["usage"], 1)
         self.assertIn("免费版", listed["plan_note"])
-        self.assertIn("$7.99/月", listed["plan_note"])
+        self.assertIn("¥39.9/月", listed["plan_note"])
         self.assertFalse(listed["is_pro"])
         original_limit = chat_backend.FREE_MEMORY_LIMIT
         chat_backend.FREE_MEMORY_LIMIT = 1
@@ -164,7 +169,7 @@ class CompanionApiTests(unittest.TestCase):
         finally:
             chat_backend.FREE_MEMORY_LIMIT = original_limit
         self.assertEqual(capped.json()["code"], "LIMIT_REACHED")
-        self.assertIn("$7.99/月", capped.json()["message"])
+        self.assertIn("¥39.9/月", capped.json()["message"])
 
     def test_goals_lookback_proposal_and_correction(self):
         registered = self._register()
@@ -312,6 +317,169 @@ class CompanionApiTests(unittest.TestCase):
             params={"confirm": "true", "password": "password123"})
         self.assertTrue(removed.json()["account_removed"])
         self.assertEqual(self.client.get("/api/auth/me", headers=headers).status_code, 401)
+
+    def _tts_patches(self):
+        ds_calls = []
+        edge_calls = []
+        sf_calls = []
+
+        def fake_ds(text, path, *args, **kwargs):
+            ds_calls.append(text)
+            with open(path, "wb") as handle:
+                handle.write(b"a" * 1200)
+            return True
+
+        def fake_edge(text, path, *args, **kwargs):
+            edge_calls.append(text)
+            with open(path, "wb") as handle:
+                handle.write(b"b" * 1200)
+
+        def fake_sf(*args, **kwargs):
+            sf_calls.append(args)
+            return False
+
+        return ds_calls, edge_calls, sf_calls, fake_ds, fake_edge, fake_sf
+
+    def _grant_pro(self, client_id):
+        db = chat_backend.SessionLocal()
+        try:
+            row = db.query(chat_backend.ProSubscription).filter(
+                chat_backend.ProSubscription.client_id == client_id).first()
+            if not row:
+                db.add(chat_backend.ProSubscription(client_id=client_id, status="active"))
+            else:
+                row.status = "active"
+            db.commit()
+        finally:
+            db.close()
+
+    def _used_chars(self, client_id):
+        db = chat_backend.SessionLocal()
+        try:
+            rows = db.query(chat_backend.TtsUsage).filter(
+                chat_backend.TtsUsage.client_id == client_id).all()
+            return sum(int(row.used_chars or 0) for row in rows)
+        finally:
+            db.close()
+
+    def test_free_and_guest_never_call_paid_tts(self):
+        ds_calls, edge_calls, sf_calls, fake_ds, fake_edge, fake_sf = self._tts_patches()
+        registered = self._register()
+        token = registered.json()["token"]
+        guest = self.client.post("/api/auth/guest", json={"confirm_adult": True}).json()
+        with patch.object(chat_backend, "_ds_tts", fake_ds), \
+                patch.object(chat_backend, "_sf_tts", fake_sf), \
+                patch.object(chat_backend, "_edge_tts_save", fake_edge), \
+                patch.object(chat_backend.client_chat.chat.completions, "create",
+                             return_value=_reply("好的")):
+            free = self.client.post("/api/chat", headers=self._auth(token), json={
+                "user_message": "今天先看简历", "character_id": "wei", "voice_enabled": True})
+            guest_chat = self.client.post("/api/chat", headers=self._auth(guest["token"]), json={
+                "user_message": "试用也要语音", "character_id": "wei", "voice_enabled": True})
+            preview = self.client.get("/api/voice-preview/wei")
+            audition = self.client.post("/api/tts-audition", headers=self._auth(token), json={
+                "voice": "longyuan_v2", "text": "你好"})
+            clone = self.client.post("/api/voice-clone", headers=self._auth(token), json={
+                "audio": "data:audio/wav;base64,AAAA"})
+        self.assertEqual(ds_calls, [])
+        self.assertEqual(sf_calls, [])
+        self.assertIn("好的", edge_calls)
+        self.assertEqual(free.json()["voice"]["engine"], "edge")
+        self.assertEqual(free.json()["voice"]["reason"], "free_plan")
+        self.assertIsNone(free.json()["voice"]["monthly_limit_chars"])
+        self.assertFalse(free.json()["voice"]["cloned_allowed"])
+        self.assertEqual(guest_chat.json()["voice"]["reason"], "free_plan")
+        self.assertEqual(guest_chat.json()["voice"]["engine"], "edge")
+        self.assertEqual(preview.status_code, 200)
+        self.assertEqual(preview.headers.get("x-voice-engine"), "edge")
+        self.assertEqual(audition.status_code, 403)
+        self.assertEqual(audition.json()["code"], "PRO_REQUIRED")
+        self.assertEqual(clone.status_code, 403)
+        self.assertEqual(clone.json()["code"], "PRO_REQUIRED")
+        self.assertEqual(self._used_chars(registered.json()["client_id"]), 0)
+
+    def test_pro_quota_uses_shanghai_month_and_stops(self):
+        ds_calls, edge_calls, sf_calls, fake_ds, fake_edge, fake_sf = self._tts_patches()
+        registered = self._register()
+        token = registered.json()["token"]
+        client_id = registered.json()["client_id"]
+        self._grant_pro(client_id)
+        previous = os.environ.get("PRO_TTS_CHAR_LIMIT")
+        os.environ["PRO_TTS_CHAR_LIMIT"] = "2"
+        try:
+            with patch.object(chat_backend, "_ds_tts", fake_ds), \
+                    patch.object(chat_backend, "_sf_tts", fake_sf), \
+                    patch.object(chat_backend, "_edge_tts_save", fake_edge), \
+                    patch.object(chat_backend.client_chat.chat.completions, "create",
+                                 return_value=_reply("好的")):
+                under = self.client.post("/api/chat", headers=self._auth(token), json={
+                    "user_message": "先说两个字", "character_id": "wei", "voice_enabled": True})
+            self.assertEqual(ds_calls, ["好的"])
+            self.assertEqual(sf_calls, [])
+            voice = under.json()["voice"]
+            self.assertEqual(voice["engine"], "cosyvoice")
+            self.assertEqual(voice["reason"], "ok")
+            self.assertEqual(voice["used_chars"], 2)
+            self.assertEqual(voice["remaining_chars"], 0)
+            self.assertEqual(voice["monthly_limit_chars"], 2)
+            self.assertFalse(voice["cloned_allowed"])
+            self.assertEqual(voice["period"], chat_backend.shanghai_period())
+            self.assertEqual(self._used_chars(client_id), 2)
+            with patch.object(chat_backend, "_ds_tts", fake_ds), \
+                    patch.object(chat_backend, "_sf_tts", fake_sf), \
+                    patch.object(chat_backend, "_edge_tts_save", fake_edge), \
+                    patch.object(chat_backend.client_chat.chat.completions, "create",
+                                 return_value=_reply("再看一下")):
+                over = self.client.post("/api/chat", headers=self._auth(token), json={
+                    "user_message": "这句更长", "character_id": "wei", "voice_enabled": True})
+        finally:
+            if previous is None:
+                os.environ.pop("PRO_TTS_CHAR_LIMIT", None)
+            else:
+                os.environ["PRO_TTS_CHAR_LIMIT"] = previous
+        self.assertEqual(ds_calls, ["好的"])
+        self.assertIn("再看一下", edge_calls)
+        self.assertEqual(over.json()["voice"]["engine"], "edge")
+        self.assertEqual(over.json()["voice"]["reason"], "quota_exhausted")
+        self.assertEqual(over.json()["voice"]["used_chars"], 2)
+        self.assertEqual(self._used_chars(client_id), 2)
+        self.assertFalse(over.json()["voice"]["cloned_allowed"])
+
+    def test_checkout_refuses_price_that_is_not_cny_3990(self):
+        class PriceAPI:
+            value = {"currency": "usd", "unit_amount": 799}
+
+            @staticmethod
+            def retrieve(_price_id):
+                return PriceAPI.value
+
+        class SessionAPI:
+            called = False
+
+            @staticmethod
+            def create(**kwargs):
+                SessionAPI.called = True
+                return type("Session", (), {"url": "https://checkout.test/session"})()
+
+        class StripeAPI:
+            Price = PriceAPI
+
+            class checkout:
+                Session = SessionAPI
+
+        with patch.object(chat_backend, "stripe_ready", return_value=True), \
+                patch.object(chat_backend, "stripe", StripeAPI):
+            mismatched = self.client.post("/api/stripe/create-checkout-session", json={
+                "client_id": "u-price"})
+            self.assertEqual(mismatched.json()["code"], "PRICE_MISMATCH")
+            self.assertFalse(SessionAPI.called)
+            self.assertIn("3990", mismatched.json()["message"])
+            PriceAPI.value = {"currency": "cny", "unit_amount": 3990}
+            matched = self.client.post("/api/stripe/create-checkout-session", json={
+                "client_id": "u-price"})
+        self.assertEqual(matched.json()["status"], "success")
+        self.assertTrue(SessionAPI.called)
+        self.assertTrue(matched.json()["url"])
 
 
 if __name__ == "__main__":
