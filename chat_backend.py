@@ -29,6 +29,7 @@ from sqlalchemy.orm import declarative_base, sessionmaker
 
 from companion_career import (
     AI_DISCLOSURE,
+    ai_disclosure_for_locale,
     CANNOT_NOTIFY,
     CANNOT_NOTIFY_EN,
     CRISIS_RESOURCES,
@@ -399,10 +400,11 @@ def _contact_view(user) -> dict:
 def _user_payload(user) -> dict:
     """登录态里前端需要的账号字段。不返回密码哈希。"""
     adult = _as_bool_or_none(user.adult_confirmed)
+    account_locale = resolve_locale(getattr(user, "locale", "") or "")
     payload = {
         "phone": user.phone if (user.phone and not user.is_guest and PHONE_RE.match(user.phone)) else "",
         "email": (getattr(user, "email", "") or ""),
-        "locale": resolve_locale(getattr(user, "locale", "") or ""),
+        "locale": account_locale,
         "timezone": getattr(user, "timezone", "") or "",
         "email_verified": False,
         "email_verification": "not_sent",
@@ -412,8 +414,8 @@ def _user_payload(user) -> dict:
         "is_guest": bool(user.is_guest),
         "guest_expires_at": str(user.guest_expires_at) if user.guest_expires_at else None,
         "emergency_contact": _contact_view(user),
-        "disclaimer": DISCLAIMER,
-        "ai_disclosure": AI_DISCLOSURE,
+        "disclaimer": disclaimer_for_locale(account_locale),
+        "ai_disclosure": ai_disclosure_for_locale(account_locale),
     }
     premium = _premium_user(user)
     voice = voice_account_view(
@@ -754,7 +756,10 @@ def auth_login(req: AuthRequest):
     gate_key = email or phone
     gate = _login_gate(gate_key)
     if gate:
-        return {"status": "error", "message": f"尝试过于频繁，请 {max(gate // 60, 1)} 分钟后再试"}
+        minutes = max(gate // 60, 1)
+        return {"status": "error", "message": (
+            f"Too many attempts. Try again in {minutes} minutes."
+            if english else f"尝试过于频繁，请 {minutes} 分钟后再试")}
     db = SessionLocal()
     try:
         user = None
@@ -780,9 +785,12 @@ def auth_login(req: AuthRequest):
 @app.post("/api/auth/guest")
 def auth_guest(req: GuestRequest, request: Request):
     """短试用：必须确认年满 18 周岁。8 条消息、约 24 小时，注册时可把数据领走。"""
+    guest_locale = resolve_locale(req.locale or "", request.headers.get("accept-language", ""))
+    english = guest_locale == "en"
     if not req.confirm_adult:
         return {"status": "error", "code": "MINOR_BLOCKED",
-                "message": "试用前请确认你已年满 18 周岁。"}
+                "message": ("Confirm that you are 18 or older before the demo."
+                            if english else "试用前请确认你已年满 18 周岁。")}
     if not (DB_READY and SessionLocal):
         return {"status": "error", "message": "数据库未就绪，请稍后再试"}
     ip = _client_ip(request)
@@ -798,7 +806,7 @@ def auth_guest(req: GuestRequest, request: Request):
             password_hash=hash_password(secrets.token_hex(16)),
             is_guest=1,
             adult_confirmed=1,
-            locale=resolve_locale(req.locale or "") if (req.locale or "").strip() else "",
+            locale=guest_locale if (req.locale or request.headers.get("accept-language", "")).strip() else "",
             guest_expires_at=datetime.datetime.utcnow() + datetime.timedelta(hours=GUEST_TTL_HOURS),
         )
         db.add(user)
@@ -812,7 +820,11 @@ def auth_guest(req: GuestRequest, request: Request):
             "token": make_token(user.id),
             "client_id": user.client_id,
             "message_limit": GUEST_MESSAGE_LIMIT,
-            "note": "这是约 24 小时的试用。注册时带上这次返回的 token 作为 guest_token，目标和记忆会转到正式账号。",
+            "note": (
+                "This demo lasts about 24 hours. Send this token as guest_token when you register to keep the goals and memories."
+                if english else
+                "这是约 24 小时的试用。注册时带上这次返回的 token 作为 guest_token，目标和记忆会转到正式账号。"
+            ),
         }
         body.update(_user_payload(user))
         return body
@@ -2449,10 +2461,14 @@ def product_info(request: Request, locale: str = ""):
         "status": "success",
         "name": "AI Companion",
         "version": APP_VERSION,
-        "positioning": "为职业转型期的人提供的 AI 陪伴：记得住的目标、可核对的记忆、低落时托住。",
+        "positioning": (
+            "An AI companion for adults changing careers: memory you can check, goals you can correct, and support when you feel low."
+            if loc == "en" else
+            "为职业转型期的人提供的 AI 陪伴：记得住的目标、可核对的记忆、低落时托住。"
+        ),
         "locale": loc,
         "disclaimer": disclaimer_for_locale(loc),
-        "ai_disclosure": AI_DISCLOSURE,
+        "ai_disclosure": ai_disclosure_for_locale(loc),
         "can_auto_notify_emergency_contact": False,
         "auto_notify_reason": CANNOT_NOTIFY_EN if loc == "en" else CANNOT_NOTIFY,
         "crisis_resources": resources_for_locale(loc),
@@ -2465,13 +2481,24 @@ def product_info(request: Request, locale: str = ""):
             "clone_requires_pro": True,
             "period_timezone": "account timezone, otherwise Asia/Shanghai",
         },
-        "pro_includes": [
-            "不限条数的长期记忆",
-            f"最长 {PRO_LOOKBACK_DAYS} 天的目标回顾",
-            "更完整的对话导出",
-            f"每月 {pro_tts_char_limit()} 字 CosyVoice，用完后当月改用系统语音",
-        ],
-        "not_included": ["成人内容", "抽卡", "角色市场", "广告"],
+        "pro_includes": (
+            [
+                "Unlimited long-term memory",
+                f"Goal lookback up to {PRO_LOOKBACK_DAYS} days",
+                "A fuller chat export",
+                f"{pro_tts_char_limit()} CosyVoice characters a month, then the system voice",
+            ] if loc == "en" else [
+                "不限条数的长期记忆",
+                f"最长 {PRO_LOOKBACK_DAYS} 天的目标回顾",
+                "更完整的对话导出",
+                f"每月 {pro_tts_char_limit()} 字 CosyVoice，用完后当月改用系统语音",
+            ]
+        ),
+        "not_included": (
+            ["Sexual content", "Gacha", "A character marketplace", "Ads"]
+            if loc == "en" else
+            ["成人内容", "抽卡", "角色市场", "广告"]
+        ),
         "docs_enabled": bool(_DOCS_ON),
     }
 

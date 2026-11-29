@@ -1,6 +1,7 @@
 """目标、记忆、导出、危机和诊断接口。使用临时 SQLite，不调用付费 API。"""
 import json
 import os
+import re
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -552,6 +553,51 @@ class CompanionApiTests(unittest.TestCase):
         self.assertIn("local emergency", chat.json()["reply"].lower())
         prompt = chat_backend.build_system_prompt("girl", "hello", "neutral", locale="en")
         self.assertIn("Reply only in English", prompt)
+
+    def test_english_product_and_guest_copy(self):
+        han = re.compile(r"[\u4e00-\u9fff]")
+        zh = self.client.get("/api/product?locale=zh-CN").json()
+        en = self.client.get("/api/product?locale=en").json()
+        self.assertEqual(
+            zh["positioning"],
+            "为职业转型期的人提供的 AI 陪伴：记得住的目标、可核对的记忆、低落时托住。")
+        self.assertIsNone(han.search(en["positioning"]))
+        self.assertIsNone(han.search(en["ai_disclosure"]))
+        self.assertTrue(en["pro_includes"])
+        for item in en["pro_includes"]:
+            self.assertIsNone(han.search(item), item)
+        for item in en["not_included"]:
+            self.assertIsNone(han.search(item), item)
+        self.assertEqual(en["pro_price"], "¥39.9/月")
+        self.assertFalse(en["can_auto_notify_emergency_contact"])
+        blocked = self.client.post("/api/auth/guest", json={
+            "confirm_adult": False, "locale": "en"})
+        self.assertEqual(blocked.json()["code"], "MINOR_BLOCKED")
+        self.assertIsNone(han.search(blocked.json()["message"]))
+        via_header = self.client.post(
+            "/api/auth/guest",
+            json={"confirm_adult": False},
+            headers={"Accept-Language": "en-US,en;q=0.9"})
+        self.assertIsNone(han.search(via_header.json()["message"]))
+        guest = self.client.post("/api/auth/guest", json={
+            "confirm_adult": True, "locale": "en"}).json()
+        self.assertEqual(guest["status"], "success")
+        self.assertIsNone(han.search(guest["note"]))
+        self.assertIsNone(han.search(guest["disclaimer"]))
+        self.assertIsNone(han.search(guest["ai_disclosure"]))
+        for _ in range(5):
+            self.client.post("/api/auth/login", json={
+                "email": "rate-limit@example.com",
+                "password": "wrong-password",
+                "locale": "en",
+            })
+        limited = self.client.post("/api/auth/login", json={
+            "email": "rate-limit@example.com",
+            "password": "wrong-password",
+            "locale": "en",
+        })
+        self.assertIsNone(han.search(limited.json()["message"]))
+        self.assertIn("minutes", limited.json()["message"])
 
     def test_dashscope_base_stays_beijing_until_configured(self):
         previous = os.environ.pop("DASHSCOPE_HTTP_BASE", None)

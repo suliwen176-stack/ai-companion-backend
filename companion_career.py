@@ -116,6 +116,7 @@ DISCLAIMER_EN = (
     "Goal progress and memories count only after you confirm them. "
     "You can leave at any time. I will not guilt you into staying."
 )
+AI_DISCLOSURE_EN = "Replies come from an AI, not a person."
 # 英文界面不附带中国热线号码。目录链接来自 IASP 官网，本轮已核对。
 # https://www.iasp.info/suicidalthoughts/ 要求联系当地紧急服务。
 # https://www.iasp.info/crisis-centres-helplines/ 指向 Find A Helpline。
@@ -358,6 +359,12 @@ def disclaimer_for_locale(locale: str) -> str:
     if resolve_locale(locale) == "en":
         return DISCLAIMER_EN
     return DISCLAIMER
+
+
+def ai_disclosure_for_locale(locale: str) -> str:
+    if resolve_locale(locale) == "en":
+        return AI_DISCLOSURE_EN
+    return AI_DISCLOSURE
 
 
 def locale_prompt(locale: str) -> str:
