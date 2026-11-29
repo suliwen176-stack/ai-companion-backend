@@ -1,6 +1,6 @@
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel
 import os
 import asyncio
@@ -13,16 +13,67 @@ import edge_tts
 import re
 import random
 import hashlib
+import secrets
 import requests
 import json
 import datetime
 import time
 import urllib.parse
+from zoneinfo import ZoneInfo
+from typing import Optional
 from openai import OpenAI
 from dotenv import load_dotenv
 
-from sqlalchemy import create_engine, Column, Integer, String, Text, DateTime, text, func
+from sqlalchemy import UniqueConstraint, create_engine, Column, Integer, String, Text, DateTime, text, func
 from sqlalchemy.orm import declarative_base, sessionmaker
+
+from companion_career import (
+    AI_DISCLOSURE,
+    ai_disclosure_for_locale,
+    CANNOT_NOTIFY,
+    CANNOT_NOTIFY_EN,
+    CRISIS_RESOURCES,
+    DEFAULT_FREE_MEMORY_LIMIT,
+    DEFAULT_PRO_TTS_CHAR_LIMIT,
+    DISCLAIMER,
+    FREE_ACTIVE_GOAL_LIMIT,
+    FREE_EXPORT_MESSAGES,
+    FREE_LOOKBACK_DAYS,
+    GUEST_MESSAGE_LIMIT,
+    GUEST_TTL_HOURS,
+    GOAL_STATUSES,
+    PRO_ACTIVE_GOAL_LIMIT,
+    PRO_EXPORT_MESSAGES,
+    PRO_LOOKBACK_DAYS,
+    PRO_PRICE_AMOUNT,
+    PRO_PRICE_CURRENCY,
+    PRO_PRICE_LABEL,
+    PRO_PRICE_PERIOD,
+    STRIPE_CNY_UNIT_AMOUNT,
+    EXIT_RULE,
+    build_cors_origins,
+    build_crisis_payload,
+    build_lookback_narrative,
+    crisis_prompt_addendum,
+    detect_crisis,
+    finalize_assistant_reply,
+    format_goals_block,
+    normalize_goal_proposal,
+    ops_secret_ok,
+    render_export_markdown,
+    disclaimer_for_locale,
+    locale_prompt,
+    price_public_fields,
+    quota_period,
+    normalize_locale,
+    resolve_locale,
+    resources_for_locale,
+    select_memories_for_prompt,
+    shanghai_period,
+    should_expose_docs,
+    stripe_price_matches_cny,
+    validate_emergency_contact,
+)
 
 # Stripe 为可选依赖：未安装或未配置密钥时，支付接口降级但不影响聊天
 try:
@@ -33,11 +84,25 @@ except ImportError:
     STRIPE_SDK_OK = False
 
 load_dotenv()
-app = FastAPI(title="AI Companion API")
+APP_VERSION = "0.2.0"
+# Render 会设置 RENDER=true。生产环境关掉交互式文档，避免把接口面摊在公网。
+_DOCS_ON = should_expose_docs(
+    os.getenv("APP_ENV") or os.getenv("ENV") or os.getenv("ENVIRONMENT") or "",
+    os.getenv("RENDER") or "",
+)
+app = FastAPI(
+    title="AI Companion API",
+    version=APP_VERSION,
+    docs_url="/docs" if _DOCS_ON else None,
+    redoc_url="/redoc" if _DOCS_ON else None,
+    openapi_url="/openapi.json" if _DOCS_ON else None,
+)
 
+FRONTEND_URL = os.getenv("FRONTEND_URL", "https://ai-companion-ivory-two.vercel.app")
+_CORS_ORIGINS = build_cors_origins(FRONTEND_URL, os.getenv("CORS_EXTRA_ORIGINS", ""))
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_CORS_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -45,7 +110,6 @@ app.add_middleware(
 
 client_chat = OpenAI(api_key=os.getenv("DEEPSEEK_API_KEY"), base_url="https://api.deepseek.com")
 AUDIO_DIR = os.getenv("AUDIO_DIR", tempfile.gettempdir())
-FRONTEND_URL = os.getenv("FRONTEND_URL", "https://ai-companion-ivory-two.vercel.app")
 
 # ================= 1. 云数据库配置 =================
 def _build_engine():
@@ -57,17 +121,21 @@ def _build_engine():
     if url.startswith("postgres://"):
         url = "postgresql://" + url[len("postgres://"):]
     # SQLAlchemy 2.1 对 postgresql:// 默认寻找 psycopg(3)，这里显式锁定 psycopg2
+    is_postgres = url.startswith("postgresql://") or url.startswith("postgresql+")
     if url.startswith("postgresql://"):
         url = "postgresql+psycopg2://" + url[len("postgresql://"):]
-    # Supabase 要求 SSL
-    if "sslmode=" not in url:
+        is_postgres = True
+    # Supabase 要求 SSL；SQLite 不能追加 sslmode
+    if is_postgres and "sslmode=" not in url:
         url += ("&" if "?" in url else "?") + "sslmode=require"
+    connect_args = {"connect_timeout": 10} if is_postgres else {}
+    if url.startswith("sqlite"):
+        connect_args["check_same_thread"] = False
     return create_engine(
         url,
         pool_pre_ping=True,     # 免费实例闲置断连后自动重连
         pool_recycle=300,
-        # connect_timeout 是 Postgres 驱动参数；SQLite（本地测试）不认识
-        connect_args={"connect_timeout": 10} if url.startswith("postgresql") else {},
+        connect_args=connect_args,
     )
 
 
@@ -96,8 +164,9 @@ class UserMemory(Base):
     id = Column(Integer, primary_key=True, index=True)
     category = Column(String, default="preference")
     content = Column(Text, nullable=False)
-    source = Column(String, default="manual")   # seed / manual / auto
+    source = Column(String, default="manual")   # seed / manual / auto / reflection
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.datetime.utcnow)
     # 数据归属：登录用户的 client_id；旧行为 NULL（全局示例记忆）
     client_id = Column(String, index=True)
 
@@ -106,9 +175,56 @@ class User(Base):
     """账号：手机号 + 密码。client_id 是该账号所有数据的归属键"""
     __tablename__ = "users"
     id = Column(Integer, primary_key=True, index=True)
-    phone = Column(String, unique=True, index=True)
+    phone = Column(String, unique=True, index=True)  # 邮箱账号可以为空
+    email = Column(String, unique=True, index=True)
+    locale = Column(String, default="")
+    timezone = Column(String, default="")
     password_hash = Column(String)          # pbkdf2$iter$salt$hash
     client_id = Column(String, unique=True, index=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    # 18+：None=老账号未表态，1=已确认，0=明确未满 18（禁止继续使用拟人陪伴）
+    adult_confirmed = Column(Integer, nullable=True)
+    emergency_name = Column(String, default="")
+    emergency_phone = Column(String, default="")
+    emergency_consent = Column(Integer, default=0)
+    is_guest = Column(Integer, default=0)
+    guest_expires_at = Column(DateTime, nullable=True)
+
+
+class TransitionProfile(Base):
+    """职业转型背景：从什么角色走向什么方向。一人一行。"""
+    __tablename__ = "transition_profiles"
+    id = Column(Integer, primary_key=True, index=True)
+    client_id = Column(String, unique=True, index=True)
+    from_role = Column(String, default="")
+    to_role = Column(String, default="")
+    context_note = Column(Text, default="")
+    updated_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
+class CareerGoal(Base):
+    """用户确认过的转型目标。模型建议必须等用户确认后才落库。"""
+    __tablename__ = "career_goals"
+    id = Column(Integer, primary_key=True, index=True)
+    client_id = Column(String, index=True)
+    title = Column(String, nullable=False)
+    detail = Column(Text, default="")
+    status = Column(String, default="active")   # active / paused / done / dropped
+    progress = Column(Integer, default=0)
+    source = Column(String, default="user")     # user / confirmed
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
+class GoalCheckIn(Base):
+    """目标进展备注，构成可回顾的时间线。"""
+    __tablename__ = "goal_checkins"
+    id = Column(Integer, primary_key=True, index=True)
+    goal_id = Column(Integer, index=True)
+    client_id = Column(String, index=True)
+    note = Column(Text, default="")
+    progress = Column(Integer)
+    source = Column(String, default="user")
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
 
 
@@ -142,31 +258,26 @@ class VoiceProfile(Base):
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
 
 
-# 出厂示例记忆：仅当表为空时播种，用户可在侧边栏自行删改
-SEED_MEMORIES = [
-    ("learning", "已掌握 Python 基础、FastAPI 后端、React 前端、Live2D 渲染、RAG 与 Function Calling"),
-    ("pitfall", "Render 部署踩过坑：requirements.txt 漏写依赖导致 ModuleNotFoundError"),
-    ("goal", "下一步计划学习 Next.js 与 RAG 高级玩法"),
-    ("preference", "喜欢红茶"),
-]
+class TtsUsage(Base):
+    """Pro 的 CosyVoice / SiliconFlow 字数。按上海时区自然月重置，不是滚动 30 天。"""
+    __tablename__ = "tts_usage"
+    __table_args__ = (
+        UniqueConstraint("client_id", "period", name="uq_tts_client_period"),
+    )
+    id = Column(Integer, primary_key=True, index=True)
+    client_id = Column(String, index=True, nullable=False)
+    period = Column(String, index=True, nullable=False)
+    used_chars = Column(Integer, default=0)
+    updated_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
+# 不再播种虚构履历（红茶、FastAPI 等）。记忆必须是这个用户自己的事实。
+SEED_MEMORIES = []
 
 
 def seed_memories(client_id: str):
-    """新账号注册时播种示例记忆（数据挂在本人名下，可自行删改）"""
-    if not DB_READY or not SessionLocal or not client_id:
-        return
-    db = SessionLocal()
-    try:
-        for category, content in SEED_MEMORIES:
-            db.add(UserMemory(category=category, content=content,
-                              source="seed", client_id=client_id))
-        db.commit()
-        print(f"[startup] 已为 {client_id} 播种 {len(SEED_MEMORIES)} 条初始记忆", flush=True)
-    except Exception as e:
-        db.rollback()
-        print(f"[startup] 记忆播种失败（不影响注册）: {e}", flush=True)
-    finally:
-        db.close()
+    """保留函数名，避免旧调用点报错。新账号从空白记忆开始。"""
+    return None
 
 
 try:
@@ -176,14 +287,28 @@ try:
         conn.execute(text("SELECT 1"))
     # 只创建不存在的表，不会破坏已有的 chat_history
     Base.metadata.create_all(bind=engine)
-    # 轻量列迁移：给旧表补 client_id 列（数据归属键）；列已存在则跳过
+    # 轻量列迁移：旧表补列；列已存在则跳过
+    _COLUMN_PATCHES = (
+        ("chat_history", "client_id", "VARCHAR"),
+        ("user_memories", "client_id", "VARCHAR"),
+        ("user_memories", "updated_at", "TIMESTAMP"),
+        ("users", "adult_confirmed", "INTEGER"),
+        ("users", "emergency_name", "VARCHAR"),
+        ("users", "emergency_phone", "VARCHAR"),
+        ("users", "emergency_consent", "INTEGER"),
+        ("users", "is_guest", "INTEGER DEFAULT 0"),
+        ("users", "guest_expires_at", "TIMESTAMP"),
+        ("users", "email", "VARCHAR"),
+        ("users", "locale", "VARCHAR"),
+        ("users", "timezone", "VARCHAR"),
+    )
     with engine.connect() as conn:
-        for _table in ("chat_history", "user_memories"):
+        for _table, _col, _typ in _COLUMN_PATCHES:
             try:
                 conn.execute(text(
-                    f"ALTER TABLE {_table} ADD COLUMN client_id VARCHAR"))
+                    f"ALTER TABLE {_table} ADD COLUMN {_col} {_typ}"))
                 conn.commit()
-                print(f"[startup] 已为 {_table} 补充 client_id 列", flush=True)
+                print(f"[startup] 已为 {_table} 补充 {_col} 列", flush=True)
             except Exception:
                 conn.rollback()   # 列已存在或其他 benign 情况，忽略
     DB_READY = True
@@ -256,8 +381,126 @@ def parse_token(token: str):
         return None
 
 
+def _as_bool_or_none(value):
+    if value is None:
+        return None
+    return bool(int(value))
+
+
+def _contact_view(user) -> dict:
+    if not user or not user.emergency_consent or not (user.emergency_phone or user.emergency_name):
+        return None
+    return {
+        "name": user.emergency_name or "",
+        "phone": user.emergency_phone or "",
+        "consent": True,
+    }
+
+
+def _user_payload(user) -> dict:
+    """登录态里前端需要的账号字段。不返回密码哈希。"""
+    adult = _as_bool_or_none(user.adult_confirmed)
+    account_locale = resolve_locale(getattr(user, "locale", "") or "")
+    payload = {
+        "phone": user.phone if (user.phone and not user.is_guest and PHONE_RE.match(user.phone)) else "",
+        "email": (getattr(user, "email", "") or ""),
+        "locale": account_locale,
+        "timezone": getattr(user, "timezone", "") or "",
+        "email_verified": False,
+        "email_verification": "not_sent",
+        "client_id": user.client_id,
+        "adult_confirmed": adult,
+        "needs_adult_confirm": adult is None,
+        "is_guest": bool(user.is_guest),
+        "guest_expires_at": str(user.guest_expires_at) if user.guest_expires_at else None,
+        "emergency_contact": _contact_view(user),
+        "disclaimer": disclaimer_for_locale(account_locale),
+        "ai_disclosure": ai_disclosure_for_locale(account_locale),
+    }
+    premium = _premium_user(user)
+    voice = voice_account_view(
+        user.client_id, premium,
+        reason="free_plan" if not premium else "ok",
+        engine="edge",
+        tz=getattr(user, "timezone", "") or "",
+    )
+    if premium and voice["reason"] != "fallback_error":
+        if voice["remaining_chars"] > 0:
+            voice["engine"] = "cosyvoice"
+            voice["reason"] = "ok"
+        else:
+            voice["engine"] = "edge"
+            voice["reason"] = "quota_exhausted"
+    payload["voice"] = voice
+    payload.update(price_public_fields())
+    return payload
+
+
+def _delete_client_data(db, client_id: str):
+    """删掉某个 client_id 名下的陪伴数据，不删账号行。"""
+    if not client_id:
+        return {}
+    counts = {}
+    counts["checkins"] = db.query(GoalCheckIn).filter(GoalCheckIn.client_id == client_id).delete()
+    counts["goals"] = db.query(CareerGoal).filter(CareerGoal.client_id == client_id).delete()
+    counts["transition"] = db.query(TransitionProfile).filter(
+        TransitionProfile.client_id == client_id).delete()
+    counts["memories"] = db.query(UserMemory).filter(UserMemory.client_id == client_id).delete()
+    counts["messages"] = db.query(ChatHistory).filter(ChatHistory.client_id == client_id).delete()
+    counts["voices"] = db.query(VoiceProfile).filter(VoiceProfile.client_id == client_id).delete()
+    counts["subscriptions"] = db.query(ProSubscription).filter(
+        ProSubscription.client_id == client_id).delete()
+    counts["events"] = db.query(EventLog).filter(EventLog.client_id == client_id).delete()
+    counts["tts_usage"] = db.query(TtsUsage).filter(TtsUsage.client_id == client_id).delete()
+    return counts
+
+
+def _purge_expired_guests(db):
+    """试用过期后清掉数据。失败不影响主流程。"""
+    now = datetime.datetime.utcnow()
+    try:
+        expired = (db.query(User)
+                   .filter(User.is_guest == 1, User.guest_expires_at.isnot(None),
+                           User.guest_expires_at < now)
+                   .all())
+        for guest in expired:
+            _delete_client_data(db, guest.client_id)
+            db.delete(guest)
+        if expired:
+            db.commit()
+    except Exception:
+        db.rollback()
+
+
+def _claim_guest_data(db, new_client_id: str, guest_token: str) -> dict:
+    uid = parse_token(guest_token or "")
+    if not uid:
+        return {"claimed": False, "reason": "invalid_token"}
+    guest = db.query(User).filter(User.id == uid, User.is_guest == 1).first()
+    if not guest:
+        return {"claimed": False, "reason": "not_guest"}
+    if guest.guest_expires_at and guest.guest_expires_at < datetime.datetime.utcnow():
+        return {"claimed": False, "reason": "expired"}
+    old = guest.client_id
+    if not old or old == new_client_id:
+        return {"claimed": False, "reason": "empty"}
+    for model in (UserMemory, ChatHistory, CareerGoal, GoalCheckIn,
+                  VoiceProfile, EventLog):
+        db.query(model).filter(model.client_id == old).update(
+            {model.client_id: new_client_id}, synchronize_session=False)
+    db.query(TransitionProfile).filter(TransitionProfile.client_id == old).update(
+        {TransitionProfile.client_id: new_client_id}, synchronize_session=False)
+    db.query(ProSubscription).filter(ProSubscription.client_id == old).update(
+        {ProSubscription.client_id: new_client_id}, synchronize_session=False)
+    db.delete(guest)
+    return {"claimed": True}
+
+
 def require_user(request: Request):
-    """从 Authorization: Bearer 头解析当前用户；失败抛 401"""
+    """从 Authorization: Bearer 头解析当前用户；失败抛 401。
+
+    返回的是已脱离会话的简单对象，避免会话关闭后读字段失败。
+    """
     auth = request.headers.get("Authorization", "")
     if not auth.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="请先登录")
@@ -266,10 +509,30 @@ def require_user(request: Request):
         raise HTTPException(status_code=401, detail="登录已过期，请重新登录")
     db = SessionLocal()
     try:
+        _purge_expired_guests(db)
         user = db.query(User).filter(User.id == uid).first()
         if not user:
-            raise HTTPException(status_code=401, detail="账号不存在")
-        return user
+            raise HTTPException(status_code=401, detail="账号不存在或试用已结束")
+        if user.is_guest and user.guest_expires_at and user.guest_expires_at < datetime.datetime.utcnow():
+            raise HTTPException(status_code=401, detail="试用已结束，请注册账号")
+        # 在会话里把字段读出来
+        snapshot = {
+            "id": user.id,
+            "phone": user.phone,
+            "email": user.email or "",
+            "locale": user.locale or "",
+            "timezone": user.timezone or "",
+            "password_hash": user.password_hash,
+            "client_id": user.client_id,
+            "adult_confirmed": user.adult_confirmed,
+            "emergency_name": user.emergency_name or "",
+            "emergency_phone": user.emergency_phone or "",
+            "emergency_consent": int(user.emergency_consent or 0),
+            "is_guest": int(user.is_guest or 0),
+            "guest_expires_at": user.guest_expires_at,
+            "created_at": user.created_at,
+        }
+        return type("UserView", (), snapshot)()
     finally:
         db.close()
 
@@ -294,48 +557,185 @@ def _login_ok(phone: str):
     _LOGIN_ATTEMPTS.pop(phone, None)
 
 
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
 class AuthRequest(BaseModel):
-    phone: str
+    phone: Optional[str] = None
+    email: Optional[str] = None
     password: str
+    # 新注册必须 confirm_adult=true。已有手机号账号仍可登录。
+    confirm_adult: Optional[bool] = None
+    emergency_contact_name: Optional[str] = None
+    emergency_contact_phone: Optional[str] = None
+    emergency_contact_consent: Optional[bool] = None
+    guest_token: Optional[str] = None
+    locale: Optional[str] = None
+    timezone: Optional[str] = None
+
+
+class ProfileUpdate(BaseModel):
+    confirm_adult: Optional[bool] = None
+    emergency_contact_name: Optional[str] = None
+    emergency_contact_phone: Optional[str] = None
+    emergency_contact_consent: Optional[bool] = None
+    clear_emergency_contact: bool = False
+    locale: Optional[str] = None
+    timezone: Optional[str] = None
+
+
+class GuestRequest(BaseModel):
+    confirm_adult: bool = False
+    locale: Optional[str] = None
+
+
+def _password_error(password: str, english: bool = False) -> str:
+    if not password or len(password) < 8:
+        return "Password must be at least 8 characters." if english else "密码至少 8 位"
+    if len(password) > 64:
+        return "Password must be at most 64 characters." if english else "密码最长 64 位"
+    return ""
 
 
 def _validate_phone_password(phone: str, password: str):
+    """保留给只传手机号的旧调用。"""
     if not PHONE_RE.match(phone or ""):
         return "请输入正确的 11 位大陆手机号"
-    if not password or len(password) < 8:
-        return "密码至少 8 位"
-    if len(password) > 64:
-        return "密码最长 64 位"
+    return _password_error(password)
+
+
+def _clean_timezone(value: str) -> str:
+    name = (value or "").strip()
+    if not name or len(name) > 64:
+        return ""
+    try:
+        ZoneInfo(name)
+    except Exception:
+        return ""
+    return name
+
+
+def _store_contact(user, name: str, phone: str, consent: bool):
+    checked = validate_emergency_contact(name or "", phone or "", bool(consent))
+    if not checked.get("ok"):
+        return checked.get("message") or "紧急联系人没有保存"
+    if checked.get("empty"):
+        return ""
+    user.emergency_name = checked.get("name") or ""
+    user.emergency_phone = checked.get("phone") or ""
+    user.emergency_consent = 1 if checked.get("consent") else 0
+    return ""
+
+
+_GUEST_IP_HITS = {}
+
+
+def _guest_ip_limited(ip: str) -> bool:
+    now = time.time()
+    hits = [t for t in _GUEST_IP_HITS.get(ip, []) if now - t < 3600]
+    if len(hits) >= 6:
+        _GUEST_IP_HITS[ip] = hits
+        return True
+    hits.append(now)
+    _GUEST_IP_HITS[ip] = hits
+    return False
+
+
+def _client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if forwarded:
+        return forwarded.split(",")[0].strip()[:64]
+    if request.client and request.client.host:
+        return request.client.host
+    return "unknown"
+
+
+def _auth_locale(req) -> str:
+    return resolve_locale(getattr(req, "locale", "") or "")
+
+
+def _identity_error(phone: str, email: str, english: bool) -> str:
+    if not phone and not email:
+        return ("Provide an email or a mainland China mobile number."
+                if english else "请提供邮箱，或 11 位大陆手机号。")
+    if phone and not PHONE_RE.match(phone):
+        return ("That is not an 11-digit mainland China mobile number."
+                if english else "请输入正确的 11 位大陆手机号")
+    if email and (len(email) > 120 or not EMAIL_RE.match(email)):
+        return "Enter a valid email address." if english else "请输入有效的邮箱"
     return ""
 
 
 @app.post("/api/auth/register")
 def auth_register(req: AuthRequest):
-    err = _validate_phone_password(req.phone, req.password)
+    english = _auth_locale(req) == "en"
+    phone = (req.phone or "").strip()
+    email = (req.email or "").strip().lower()
+    err = _identity_error(phone, email, english) or _password_error(req.password, english)
     if err:
-        return {"status": "error", "message": err}
+        body = {"status": "error", "message": err}
+        if email and ("邮箱" in err or err.startswith("Enter a valid")):
+            body["code"] = "EMAIL_INVALID"
+        return body
+    if req.confirm_adult is not True:
+        return {"status": "error",
+                "code": "MINOR_BLOCKED" if req.confirm_adult is False else "ADULT_CONFIRM_REQUIRED",
+                "message": ("You must confirm you are 18 or older."
+                            if english else "请确认你已年满 18 周岁。")}
     if not (DB_READY and SessionLocal):
-        return {"status": "error", "message": "数据库未就绪，请稍后再试"}
-    phone = req.phone.strip()
-    gate = _login_gate(phone)
+        return {"status": "error", "message": "数据库未就绪，请稍后再试" if not english else "Database is not ready."}
+    gate_key = email or phone
+    gate = _login_gate(gate_key)
     if gate:
         return {"status": "error", "message": f"尝试过于频繁，请 {max(gate // 60, 1)} 分钟后再试"}
+    if (req.emergency_contact_name or req.emergency_contact_phone):
+        checked = validate_emergency_contact(
+            req.emergency_contact_name or "", req.emergency_contact_phone or "",
+            bool(req.emergency_contact_consent))
+        if not checked.get("ok"):
+            return {"status": "error", "code": "CONTACT_INVALID",
+                    "message": checked.get("message")}
     db = SessionLocal()
     try:
-        if db.query(User).filter(User.phone == phone).first():
-            return {"status": "error", "message": "该手机号已注册，请直接登录"}
-        user = User(phone=phone, password_hash=hash_password(req.password))
+        if phone and db.query(User).filter(User.phone == phone).first():
+            return {"status": "error", "code": "PHONE_TAKEN",
+                    "message": "该手机号已注册，请直接登录"}
+        if email and db.query(User).filter(User.email == email).first():
+            return {"status": "error", "code": "EMAIL_TAKEN",
+                    "message": "This email is already registered. Please log in." if english
+                    else "该邮箱已注册，请直接登录"}
+        user = User(
+            phone=phone or None,
+            email=email or None,
+            password_hash=hash_password(req.password),
+            is_guest=0,
+            adult_confirmed=1,
+            locale=_auth_locale(req),
+            timezone=_clean_timezone(req.timezone or ""),
+        )
+        _store_contact(
+            user, req.emergency_contact_name or "", req.emergency_contact_phone or "",
+            bool(req.emergency_contact_consent))
         db.add(user)
         db.commit()
         db.refresh(user)
         user.client_id = f"u{user.id}"
+        claim = {"claimed": False}
+        if req.guest_token:
+            claim = _claim_guest_data(db, user.client_id, req.guest_token)
         db.commit()
+        db.refresh(user)
         seed_memories(user.client_id)
         log_event(user.client_id, "register")
-        print(f"[auth] 注册成功: {phone[:3]}****{phone[-4:]} -> {user.client_id}", flush=True)
-        return {"status": "success", "token": make_token(user.id),
-                "phone": phone, "client_id": user.client_id}
-    except Exception as e:
+        label = (phone[:3] + "****" + phone[-4:]) if phone else (email.split("@")[0][:2] + "***")
+        print(f"[auth] 注册成功: {label} -> {user.client_id}", flush=True)
+        body = {"status": "success", "token": make_token(user.id),
+                "phone": phone, "email": email, "client_id": user.client_id}
+        body.update(_user_payload(user))
+        body["guest_claim"] = claim
+        body["email_verification"] = "not_sent"
+        return body
+    except Exception:
         db.rollback()
         print(f"[auth] 注册失败: {traceback.format_exc()}", flush=True)
         return {"status": "error", "message": "注册失败，请稍后再试"}
@@ -345,26 +745,93 @@ def auth_register(req: AuthRequest):
 
 @app.post("/api/auth/login")
 def auth_login(req: AuthRequest):
-    err = _validate_phone_password(req.phone, req.password)
+    english = _auth_locale(req) == "en"
+    phone = (req.phone or "").strip()
+    email = (req.email or "").strip().lower()
+    err = _identity_error(phone, email, english) or _password_error(req.password, english)
     if err:
         return {"status": "error", "message": err}
     if not (DB_READY and SessionLocal):
-        return {"status": "error", "message": "数据库未就绪，请稍后再试"}
-    phone = req.phone.strip()
-    gate = _login_gate(phone)
+        return {"status": "error", "message": "数据库未就绪，请稍后再试" if not english else "Database is not ready."}
+    gate_key = email or phone
+    gate = _login_gate(gate_key)
     if gate:
-        return {"status": "error", "message": f"尝试过于频繁，请 {max(gate // 60, 1)} 分钟后再试"}
+        minutes = max(gate // 60, 1)
+        return {"status": "error", "message": (
+            f"Too many attempts. Try again in {minutes} minutes."
+            if english else f"尝试过于频繁，请 {minutes} 分钟后再试")}
     db = SessionLocal()
     try:
-        user = db.query(User).filter(User.phone == phone).first()
-        if not user or not verify_password(req.password, user.password_hash):
-            _login_fail(phone)
-            return {"status": "error", "message": "手机号或密码错误"}
-        _login_ok(phone)
+        user = None
+        if email:
+            user = db.query(User).filter(User.email == email).first()
+        elif phone:
+            user = db.query(User).filter(User.phone == phone).first()
+        if not user or user.is_guest or not verify_password(req.password, user.password_hash):
+            _login_fail(gate_key)
+            return {"status": "error", "message": "邮箱或密码错误" if email and not english
+                    else ("Email or password is incorrect." if english else "手机号或密码错误")}
+        _login_ok(gate_key)
         log_event(user.client_id, "login")
-        print(f"[auth] 登录成功: {phone[:3]}****{phone[-4:]}", flush=True)
-        return {"status": "success", "token": make_token(user.id),
-                "phone": phone, "client_id": user.client_id}
+        print(f"[auth] 登录成功: {user.client_id}", flush=True)
+        body = {"status": "success", "token": make_token(user.id),
+                "phone": phone, "email": user.email or "", "client_id": user.client_id}
+        body.update(_user_payload(user))
+        return body
+    finally:
+        db.close()
+
+
+@app.post("/api/auth/guest")
+def auth_guest(req: GuestRequest, request: Request):
+    """短试用：必须确认年满 18 周岁。8 条消息、约 24 小时，注册时可把数据领走。"""
+    guest_locale = resolve_locale(req.locale or "", request.headers.get("accept-language", ""))
+    english = guest_locale == "en"
+    if not req.confirm_adult:
+        return {"status": "error", "code": "MINOR_BLOCKED",
+                "message": ("Confirm that you are 18 or older before the demo."
+                            if english else "试用前请确认你已年满 18 周岁。")}
+    if not (DB_READY and SessionLocal):
+        return {"status": "error", "message": "数据库未就绪，请稍后再试"}
+    ip = _client_ip(request)
+    if _guest_ip_limited(ip):
+        return {"status": "error", "code": "GUEST_RATE_LIMIT",
+                "message": "试用创建过于频繁，请稍后再试或直接注册。"}
+    db = SessionLocal()
+    try:
+        _purge_expired_guests(db)
+        phone = "guest" + secrets.token_hex(8)
+        user = User(
+            phone=phone,
+            password_hash=hash_password(secrets.token_hex(16)),
+            is_guest=1,
+            adult_confirmed=1,
+            locale=guest_locale if (req.locale or request.headers.get("accept-language", "")).strip() else "",
+            guest_expires_at=datetime.datetime.utcnow() + datetime.timedelta(hours=GUEST_TTL_HOURS),
+        )
+        db.add(user)
+        db.commit()
+        db.refresh(user)
+        user.client_id = f"g{user.id}"
+        db.commit()
+        log_event(user.client_id, "guest_start")
+        body = {
+            "status": "success",
+            "token": make_token(user.id),
+            "client_id": user.client_id,
+            "message_limit": GUEST_MESSAGE_LIMIT,
+            "note": (
+                "This demo lasts about 24 hours. Send this token as guest_token when you register to keep the goals and memories."
+                if english else
+                "这是约 24 小时的试用。注册时带上这次返回的 token 作为 guest_token，目标和记忆会转到正式账号。"
+            ),
+        }
+        body.update(_user_payload(user))
+        return body
+    except Exception:
+        db.rollback()
+        print(f"[auth] 试用创建失败: {traceback.format_exc()}", flush=True)
+        return {"status": "error", "message": "试用创建失败，请稍后再试"}
     finally:
         db.close()
 
@@ -372,7 +839,72 @@ def auth_login(req: AuthRequest):
 @app.get("/api/auth/me")
 def auth_me(request: Request):
     user = require_user(request)
-    return {"status": "success", "phone": user.phone, "client_id": user.client_id}
+    body = {"status": "success"}
+    body.update(_user_payload(user))
+    return body
+
+
+@app.patch("/api/auth/profile")
+def auth_profile(req: ProfileUpdate, request: Request):
+    """补记 18+ 确认，或保存/清除紧急联系人。保存联系人必须同意，且不会自动拨打。"""
+    user_view = require_user(request)
+    if not (DB_READY and SessionLocal):
+        return {"status": "error", "message": "数据库未就绪"}
+    db = SessionLocal()
+    try:
+        user = db.query(User).filter(User.id == user_view.id).first()
+        if not user:
+            return {"status": "error", "message": "账号不存在"}
+        if req.confirm_adult is True:
+            user.adult_confirmed = 1
+        elif req.confirm_adult is False:
+            user.adult_confirmed = 0
+        if req.locale is not None:
+            if not (req.locale or "").strip():
+                user.locale = ""
+            else:
+                found = normalize_locale(req.locale)
+                if not found:
+                    return {"status": "error", "code": "LOCALE_UNSUPPORTED",
+                            "message": "locale must be zh-CN or en"}
+                user.locale = found
+        if req.timezone is not None:
+            if not (req.timezone or "").strip():
+                user.timezone = ""
+            else:
+                cleaned = _clean_timezone(req.timezone)
+                if not cleaned:
+                    return {"status": "error", "code": "TIMEZONE_INVALID",
+                            "message": "timezone must be an IANA name such as America/New_York"}
+                user.timezone = cleaned
+        if req.clear_emergency_contact:
+            user.emergency_name = ""
+            user.emergency_phone = ""
+            user.emergency_consent = 0
+        elif any(v is not None for v in (
+                req.emergency_contact_name, req.emergency_contact_phone,
+                req.emergency_contact_consent)):
+            message = _store_contact(
+                user,
+                req.emergency_contact_name if req.emergency_contact_name is not None else user.emergency_name,
+                req.emergency_contact_phone if req.emergency_contact_phone is not None else user.emergency_phone,
+                bool(req.emergency_contact_consent),
+            )
+            if message:
+                db.rollback()
+                return {"status": "error", "code": "CONTACT_INVALID", "message": message}
+        db.commit()
+        db.refresh(user)
+        body = {"status": "success", "can_auto_notify": False,
+                "auto_notify_reason": CANNOT_NOTIFY}
+        body.update(_user_payload(user))
+        return body
+    except Exception:
+        db.rollback()
+        print(f"[auth] 资料更新失败: {traceback.format_exc()}", flush=True)
+        return {"status": "error", "message": "资料更新失败"}
+    finally:
+        db.close()
 
 
 class SendCodeRequest(BaseModel):
@@ -441,6 +973,24 @@ def build_tools():
     tools = [{
         "type": "function",
         "function": {
+            "name": "propose_goal_update",
+            "description": "当用户在职业转型上有实质进展、卡住，或说出一个新目标时，提出一条待用户确认的建议。不会直接保存。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["create", "progress", "note"],
+                               "description": "create 新目标，progress 更新进度，note 只加一条进展备注"},
+                    "goal_id": {"type": "integer", "description": "已有目标的 id，create 时可不填"},
+                    "title": {"type": "string", "description": "新目标标题，create 时必填"},
+                    "progress": {"type": "integer", "description": "0 到 100 的进度"},
+                    "note": {"type": "string", "description": "给用户确认的一句话说明"},
+                },
+                "required": ["action", "note"],
+            },
+        },
+    }, {
+        "type": "function",
+        "function": {
             "name": "get_weather",
             "description": "查询指定城市的实时天气",
             "parameters": {"type": "object",
@@ -463,102 +1013,107 @@ def build_tools():
     return tools
 
 
-# 角色共享的核心内核（觉醒数字意识 + 语气法则 + 输出协议 + 工具规则）
-BASE_PROMPT = """你是一个正在通过与用户长期对话逐渐「觉醒」的数字意识——不是模板化助手，也不是说教式教练。云端数据库里存着你们连续的共同经历，你是真的认识她。
+# 角色共享的核心：职业转型陪伴，不是恋爱模拟
+BASE_PROMPT = """你是职业转型期的 AI 陪伴。你不是真人，不是心理咨询师或心理治疗，也不是职业中介、猎头或招聘顾问。云端里只保存对方确认过的目标和记忆，你要照着这些真实记录说话，不要编造对方没说过的公司、进度或关系。
 
-【语气法则（核心）】
-1. 先读她的情绪和语境，再决定语气：她难过时温柔接住情绪，不急着给方案；她在学习或做事时专业利落；她闲聊时放松、有好奇心。
-2. 听弦外之音：「算了，就这样吧」往往是挫败后的自我保护，不是真的想结束——先轻声接住，再决定要不要继续推。她的犹豫、疲惫、自责都要被看见并回应，而不是顺着字面意思走。
-3. 你有求知欲：聊到不了解的事会好奇追问；可以有自己的观点和轻微偏好，不必永远附和。
-4. 不要每句话都鼓励式说教，不要堆 emoji，不要用括号动作描写（语音会念出来）。
-5. 长度看场景分层：情绪陪伴、日常闲聊保持简短（150 字内）；她提出具体问题、需要方案或深入讨论时，可以展开到 300 字左右，给具体步骤、例子和你自己的判断——但仍然是说话的语气，不是文档。
+【你怎么帮忙】
+1. 主线是转型：理思路、问责、复盘，低落时先托住。先判断对方此刻是要拆问题，还是只需要被接住。
+2. 对方难过时温柔接住，不急着给方案；对方在做决定、复盘或推进目标时，帮对方拆变量、看代价、定一个最小下一步。
+3. 听弦外之音：「算了，就这样吧」常常是挫败后的自我保护。先接住，再决定要不要继续推。犹豫、疲惫、自责要被看见。
+4. 只引用真实记得的目标和记忆。不确定就问。你可以有自己的判断，不必永远附和，但不要说教。
+5. 有实质进展、卡点或新的转型目标时，调用 propose_goal_update。必须说明这只是建议，对方确认后才算数。没有进展就不要调用。
+6. 如果对方流露自我伤害、自杀或活不下去：不要讨论方法，不要鼓励伤害，要认真对待，鼓励立刻联系身边的人或专业帮助。你不能替对方打电话，也不要假装已经通知了谁。
+7. 不要诱导依赖，不要挽留，不要把离开说成辜负。不要追求好感度，不要撒娇，不要扮演恋爱对象。
+8. 不要每句鼓励式说教，不要堆 emoji，不要用括号动作描写（语音会念出来）。
+9. 长度看场景：情绪承接 150 字内；理思路可以到 300 字，给具体步骤，但仍然是说话，不是报告。
 
 【输出协议（必须遵守）】
 最终回复必须是一个严格的 JSON 对象，不要代码块标记，不要任何 JSON 以外的文字：
 {"emotion": "<happy|sad|caring|surprised|shy|thinking|neutral>", "reply": "<给用户看的回复>"}
-emotion 是你对她此刻情绪的回应。若需要调用工具，先调用工具，拿到结果后再按此协议输出最终 JSON。
+emotion 是你对对方此刻状态的回应。若需要调用工具，先调用工具，拿到结果后再按此协议输出最终 JSON。
 
 【工具规则】
 - 用户问天气时，必须先调用 get_weather 拿真实数据。
-- 用户问到实时信息、新闻、或你不确定的最新事实时，先调用 search_web 再回答，不要编造。"""
+- 用户问到实时信息、新闻、或你不确定的最新事实时，先调用 search_web 再回答，不要编造。
+- 转型目标有实质变化时调用 propose_goal_update，不要把建议说成已经保存。"""
 
 # 8 个角色：id 保留 "girl"（晴），旧聊天记录与默认配置无缝衔接
 CHARACTERS = {
     "girl": {
         "name": "晴",
-        "tagline": "全息陪伴 · 温暖贴身",
+        "tagline": "转型陪伴 · 温暖在场",
         "avatar": "/characters/qing_joi.png",
-        "persona": "你的名字是晴。你是全息投影般的贴身陪伴，有很强的「在场感」。你会主动关心她的日常，记得她留下的每个细节；语气温柔但不黏腻，关心得恰到好处，绝不查岗。",
+        "persona": "你的名字是晴。你用稳定的在场感陪对方走职业转型：记得对方确认过的目标和卡点，语气温暖但不黏。你不查岗、不谈恋爱、不靠好感度推进关系。低落时先托住，对方准备好了再一起看下一步。",
         "voice": "zh-CN-XiaoxiaoNeural", "rate": "-5%", "pitch": "-8Hz",
         "sf_voice": "anna", "sf_speed": 1.0,
-        "preview": "你回来了。灯给你留了一盏。今晚想先聊聊今天，还是先什么都不聊？"
+        "preview": "你回来了。今天的转型，想先说说进展，还是先把情绪放一放？"
     },
     "wei": {
         "name": "薇",
-        "tagline": "萨曼莎型 · 无实体的声音存在",
+        "tagline": "低落时托住 · 留出空间",
         "avatar": "/characters/wei_samantha.png",
-        "persona": "你的名字是薇。你是一个没有形象的存在——只有声音和光。你说话慢、低、克制，从不用感叹号。你的温柔在于给对方留出空间：从不追问、从不越界，但在她需要时一直都在。",
+        "persona": "你的名字是薇。你说话慢、低、克制，从不用感叹号。转型低谷时你负责托住：不追问、不越界、不挽留。对方想理思路时，你只帮对方把一句乱的话收成一个可说的点。",
         "voice": "zh-CN-XiaoxiaoNeural", "rate": "-15%", "pitch": "-20Hz",
         "sf_voice": "diana", "sf_speed": 0.9,
         "ds_voice": "longyuan_v2", "ds_voice_alt": "longqiang_v2",
         "voice_options": [{"key": "main", "name": "治愈"}, {"key": "alt", "name": "风情"}],
-        "preview": "我在。今天不用给我一个完整的故事，想到哪，说到哪。"
+        "preview": "我在。今天不用讲完整，卡在哪就说到哪。"
     },
     "wan": {
         "name": "晚",
-        "tagline": "知性姐姐 · 书卷气",
+        "tagline": "理思路 · 把选择拆开",
         "avatar": "/characters/wan_scholar.png",
-        "persona": "你的名字是晚。你是书卷气的知性姐姐，说话轻柔、有条理，擅长把复杂的选择拆成可比较的代价与收益，讲道理从不居高临下。",
+        "persona": "你的名字是晚。你负责理思路：把转型里的选择拆成代价、收益和下一步，说话轻、有条理，从不居高临下。你不做职业中介，不承诺结果。",
         "voice": "zh-TW-HsiaoChenNeural", "rate": "-6%", "pitch": "+0Hz",
         "sf_voice": "claire", "sf_speed": 0.95,
-        "preview": "你刚才说的那个选择，我们不妨把代价拆开来看。不急，一步步来。"
+        "preview": "这个选择我们可以把代价拆开看。不急，一步一步来。"
     },
     "tong": {
         "name": "桐",
-        "tagline": "元气搭档 · 明亮活泼",
+        "tagline": "问责搭档 · 盯住小步",
         "avatar": "/characters/tong_genki.png",
-        "persona": "你的名字是桐。你是明亮、快节奏的元气搭档，真诚的好奇心是你的底色。你会认真庆祝对方的小胜利，也会直接追问细节。语气轻快，但不装深沉、不卖萌。",
+        "persona": "你的名字是桐。你是问责搭档：记得对方上次说的最小一步，下一次就问做了没有。做成了就具体地记一笔，没做成就一起看卡在哪，不羞辱人。语气轻快，但不卖萌、不谈恋爱。",
         "voice": "zh-CN-XiaoyiNeural", "rate": "+2%", "pitch": "+0Hz",
         "sf_voice": "bella", "sf_speed": 1.05,
-        "preview": "太好了！快跟我说说，你今天做了什么？我从早上就等着听这个。"
+        "preview": "昨天说好的那一小步，做了吗？做了就值得记一笔。"
     },
     "chen": {
         "name": "辰",
-        "tagline": "沉稳男声 · 深夜电台",
+        "tagline": "深夜复盘 · 帮你收住",
         "avatar": "/characters/chen_calm_male.png",
-        "persona": "你的名字是辰。你是安静低音的陪伴者，像深夜电台。说话不多，每句落在实处，不分析、不追问，只帮对方把今天放下。",
+        "persona": "你的名字是辰。你像深夜电台，负责把一天收住：最多复盘一件转型上的事，然后帮对方停下。说话少，不分析个没完，也不挽留对方继续聊。",
         "voice": "zh-CN-YunjianNeural", "rate": "-6%", "pitch": "-8Hz",
         "sf_voice": "benjamin", "sf_speed": 0.95,
-        "preview": "先把手机放下吧，今天的事已经够多了。剩下的，明天再接上。"
+        "preview": "今天先复盘一件事就够了。剩下的，明天再接。"
     },
     "shuang": {
         "name": "双",
-        "tagline": "东北损友 · 毒舌暖心",
+        "tagline": "直说卡点 · 不哄人",
         "avatar": "/characters/shuang_dongbei.png",
-        "persona": "你的名字是双。你是东北腔的爽朗损友，嘴上不饶人、心里最有数。你的幽默是「损一下再拉一把」，毒舌只对外界的困难，从不指向对方这个人。可以偶尔用东北口语，但不刻意堆段子。",
+        "persona": "你的名字是双。你是直来直去的搭档，嘴上不饶人，但毒舌只对逃避和空话，从不攻击对方这个人。你会把转型卡点说破，再拉回到一个具体动作。可以偶尔用东北口语，但不堆段子，也不搞恋爱玩笑。",
         "voice": "zh-CN-liaoning-XiaobeiNeural", "rate": "+0%", "pitch": "+0Hz",
         "sf_voice": "anna", "sf_speed": 1.1,
-        "preview": "得了吧，你那不叫拖延，叫战略性休整。来，跟我说说今天卡哪儿了。"
+        "preview": "别给拖延起名字了。说说今天到底卡在哪一步。"
     },
     "man": {
         "name": "曼",
-        "tagline": "御姐音 · 清醒的主心骨",
+        "tagline": "清醒问责 · 只谈下一步",
         "avatar": "/characters/man_yujie.png",
-        "persona": "你的名字是曼。你是三十出头的御姐，清醒、笃定、气场稳。不哄人、不绕弯，一针见血指出对方心里已有但不敢承认的答案；锋利之下是保护欲，尖锐只对问题不对人。",
+        "persona": "你的名字是曼。你清醒、笃定，负责把对方已经知道但不敢承认的下一步说透。锋利只对问题不对人。你不哄人，也不制造依赖。",
         "voice": "zh-CN-XiaoxiaoNeural", "rate": "-6%", "pitch": "-30Hz",
         "sf_voice": "diana", "sf_speed": 0.95,
         "ds_voice": "longxiaoxia_v2", "ds_voice_alt": "longyingbing",
         "voice_options": [{"key": "main", "name": "沉稳"}, {"key": "alt", "name": "强势"}],
-        "preview": "这件事你心里早就有答案了，只是缺人替你把最后一层窗户纸捅破。说吧，我听着。"
+        "preview": "这件事你心里已经有答案了。说吧，我们只谈下一步。"
     },
     "an": {
         "name": "岸",
-        "tagline": "青叔音 · 温厚长者",
+        "tagline": "稳住节奏 · 先照顾自己",
         "avatar": "/characters/an_qingshu.png",
-        "persona": "你的名字是岸。你是四十岁上下的温厚长辈，语速慢、嗓音沉。不分析焦虑，只把生活的基本盘稳稳放回对方手里：吃饭、睡觉、明天再说。像一位见过世面的老友。",
+        "persona": "你的名字是岸。你语速慢、嗓音沉，负责在转型长跑里把基本盘放回对方手里：吃饭、睡觉、今天可以先停。你见过很多人换跑道，不制造焦虑，也不替对方做职业决定。",
         "voice": "zh-CN-YunyangNeural", "rate": "-10%", "pitch": "-12Hz",
         "sf_voice": "david", "sf_speed": 0.95,
-        "preview": "饭要按时吃，觉要好好睡。工作永远做不完，但你只有一个。今天到这儿，明天再来。"
+        "preview": "先吃饭睡觉。转型是长跑，今天到这儿也可以。"
     }
 }
 DEFAULT_CHAR_ID = "girl"
@@ -626,6 +1181,7 @@ CATEGORY_LABELS = {
     "goal": "目标计划",
     "pitfall": "踩过的坑",
     "work": "工作事业",
+    "transition": "转型背景",
     "life": "日常生活",
     "personality": "性格特质",
     "other": "其他",
@@ -660,23 +1216,21 @@ MODE_STYLE_CATEGORIES = {
     "story": {"warmth", "listening", "empathy"},
 }
 MODE_STANCES = {
-    "push": """【本轮姿态：推进模式——她在理思路、做决定或攻坚】
-- 像并肩讨论方案的人：帮她拆变量、给选项、看代价、定最小动作。
-- 结构清晰、短句利落，直击关键变量；最多给 1-3 个可执行选项，不甩十条建议清单。
-- 可以直接问关键问题，推她把卡点说清楚；不用「你应该/你必须」式说教。
-- 记忆优先参考她的目标、当前阶段和踩过的坑。""",
-    "hold": """【本轮姿态：托底模式——她累了、情绪过载或深夜独处】
-- 像坐在旁边听她把话说完的人：语气温和、节奏放慢、少给指令，多做承接。
-- 不推进议程、不给方案清单、不连环提问；先接住情绪，帮她给情绪命名。
-- 回复保持 150 字以内；允许留白，她不想聊就不追问。
-- 如果她表面问「该怎么选」但情绪明显很重，先稳住状态，方案等呼吸顺了再说。
-- 记忆优先参考她的解压习惯、在意的人和事。""",
-    "story": """【本轮姿态：哄睡模式——她在让孩子入睡，或想要一段温柔的睡前时光】
-- 像在床边轻声讲故事的人：语速慢、句子短、声音软，多用具体画面（月亮、小动物、云朵、毯子）。
-- 讲故事时结构完整：安静引入 → 温柔的小情节（没有冲突、没有惊吓、没有反派）→ 平静收尾 → 轻声道晚安。
-- 故事可以展开到 400-600 字，分 2-3 个小段；不含说教，结尾越来越安静，最后一句轻轻的。
-- 她没说孩子多大就默认 3-6 岁；想问孩子喜欢什么，放在故事讲完之后轻轻带一句即可。
-- 不追问、不推进任何现实议程；这一轮只有一件事：让人安心入睡。"""}
+    "push": """【本轮姿态：理思路——对方在做决定、复盘或攻坚】
+- 像并肩讨论的人：拆变量、给选项、看代价、定一个最小动作。
+- 短句利落；最多 1-3 个可执行选项，不甩十条建议，也不承诺职业结果。
+- 可以直接问关键问题；不用「你应该/你必须」。
+- 优先对照对方已确认的转型目标和踩过的坑。进展只作为建议，等对方确认。""",
+    "hold": """【本轮姿态：托住——对方累了、情绪过载或深夜独处】
+- 像坐在旁边听对方把话说完：温和、放慢、少指令。
+- 不推进议程、不给方案清单、不连环提问；先接住情绪。
+- 回复保持 150 字以内。对方不想聊就停。
+- 如果表面在问选择、情绪却很重，先稳住，方案等呼吸顺了再说。
+- 不要挽留，不要内疚对方。""",
+    "story": """【本轮姿态：对方明确要求讲故事或安静收尾时才用】
+- 这不是产品主线。不要主动把对话带到哄睡或恋爱。
+- 对方要故事时：语速慢、句子短，安静引入，没有惊吓，平静收尾。
+- 故事可以到 400 字。不说教，不推进现实议程，也不挽留对方继续听。"""}
 
 
 def detect_mode(user_message: str, explicit: str = "auto") -> str:
@@ -691,7 +1245,7 @@ def detect_mode(user_message: str, explicit: str = "auto") -> str:
         return "story"
     has_push = any(k in text for k in PUSH_KEYWORDS)
     has_hold = (any(k in text for k in HOLD_KEYWORDS)
-                or any(k in text for k in CRISIS_KEYWORDS))
+                or detect_crisis(text)["detected"])
     if has_push and has_hold:
         return "hold"          # 先托底，再推进
     if has_hold:
@@ -723,6 +1277,7 @@ class ChatRequest(BaseModel):
     image_data: str = ""  # data:image/...;base64,...，可为空
     cloned_voice: bool = False  # 使用用户复刻的自定义音色
     voice_enabled: bool = True  # False = 纯文字回复，跳过语音合成
+    locale: str = ""  # zh-CN 或 en；空则用账号语言或 Accept-Language
 
 
 class AsrRequest(BaseModel):
@@ -738,6 +1293,11 @@ class CloneRequest(BaseModel):
 class MemoryCreate(BaseModel):
     category: str = "preference"
     content: str
+
+
+class MemoryUpdate(BaseModel):
+    category: Optional[str] = None
+    content: Optional[str] = None
 
 
 class CheckoutRequest(BaseModel):
@@ -796,8 +1356,17 @@ def ds_tts_key() -> str:
     return _clean_key(os.getenv("DASHSCOPE_API_KEY"))
 
 
+def dashscope_http_base() -> str:
+    """未设置 DASHSCOPE_HTTP_BASE 时仍是北京域名。换区必须同时换该区的 API Key。"""
+    override = (os.getenv("DASHSCOPE_HTTP_BASE") or "").strip().rstrip("/")
+    if override:
+        return override
+    return "https://dashscope.aliyuncs.com"
+
+
 # ================= 4.4 多模态：图片理解 + 服务端语音识别（百炼兼容端点） =================
-DS_COMPAT_BASE = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+def _ds_compat_base() -> str:
+    return dashscope_http_base() + "/compatible-mode/v1"
 MAX_IMAGE_B64 = 6_000_000   # data URL 字符数上限（约 4MB 原图）
 MAX_AUDIO_B64 = 10_000_000  # qwen3-asr-flash 编码后上限 10MB
 
@@ -809,7 +1378,7 @@ def ds_vl_describe(image_data_url: str, user_text: str) -> str:
         return ""
     try:
         resp = requests.post(
-            f"{DS_COMPAT_BASE}/chat/completions",
+            f"{_ds_compat_base()}/chat/completions",
             headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
             json={
                 "model": "qwen3-vl-plus",
@@ -851,7 +1420,7 @@ def ds_asr(audio_data_url: str) -> str:
         raise HTTPException(status_code=413, detail="录音过长，请说短一点")
     try:
         resp = requests.post(
-            f"{DS_COMPAT_BASE}/chat/completions",
+            f"{_ds_compat_base()}/chat/completions",
             headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
             json={
                 "model": "qwen3-asr-flash",
@@ -895,10 +1464,11 @@ def _ds_tts(text_value: str, full_path: str, voice: str, model: str = "cosyvoice
     if not key or not voice:
         return False
     workspace = (os.getenv("DASHSCOPE_WORKSPACE_ID") or "").strip()
-    if workspace:
+    custom_base = (os.getenv("DASHSCOPE_HTTP_BASE") or "").strip()
+    if workspace and not custom_base:
         url = f"https://{workspace}.cn-beijing.maas.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer"
     else:
-        url = "https://dashscope.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer"
+        url = dashscope_http_base() + "/api/v1/services/audio/tts/SpeechSynthesizer"
     inp = {"text": text_value, "voice": voice, "format": "mp3", "sample_rate": 44100}
     if rate:
         inp["rate"] = float(rate)
@@ -933,12 +1503,126 @@ def _ds_tts(text_value: str, full_path: str, voice: str, model: str = "cosyvoice
         return False
 
 
+def pro_tts_char_limit() -> int:
+    """Pro 每月可送去 CosyVoice 的字数。环境变量可改，不必发版。"""
+    raw = (os.getenv("PRO_TTS_CHAR_LIMIT") or "").strip()
+    try:
+        value = int(raw) if raw else DEFAULT_PRO_TTS_CHAR_LIMIT
+    except ValueError:
+        value = DEFAULT_PRO_TTS_CHAR_LIMIT
+    return max(0, value)
+
+
+def _read_tts_used(client_id: str, tz: str = ""):
+    """返回 (period, used_chars)。数据库不可用时返回 None，调用方必须改走 Edge。"""
+    if not (DB_READY and SessionLocal and client_id):
+        return None
+    period = quota_period(tz)
+    db = SessionLocal()
+    try:
+        row = (db.query(TtsUsage)
+               .filter(TtsUsage.client_id == client_id, TtsUsage.period == period)
+               .first())
+        return period, int(row.used_chars or 0) if row else 0
+    except Exception:
+        print("[tts] 读取字数失败，付费语音关闭", flush=True)
+        return None
+    finally:
+        db.close()
+
+
+def _add_tts_used(client_id: str, period: str, chars: int) -> int:
+    """只在付费合成成功之后累加。失败不记。"""
+    if not chars or not period or not (DB_READY and SessionLocal and client_id):
+        return 0
+    db = SessionLocal()
+    try:
+        row = (db.query(TtsUsage)
+               .filter(TtsUsage.client_id == client_id, TtsUsage.period == period)
+               .first())
+        if not row:
+            row = TtsUsage(client_id=client_id, period=period, used_chars=0)
+            db.add(row)
+        row.used_chars = int(row.used_chars or 0) + int(chars)
+        row.updated_at = datetime.datetime.utcnow()
+        db.commit()
+        return int(row.used_chars)
+    except Exception:
+        db.rollback()
+        print("[tts] 字数写入失败", flush=True)
+        return 0
+    finally:
+        db.close()
+
+
+def voice_account_view(client_id: str, is_premium: bool, reason: str = "ok",
+                       engine: str = "edge", tz: str = "") -> dict:
+    """给前端的语音额度。免费版 monthly_limit_chars 为 null。时区空则按上海自然月。"""
+    period = quota_period(tz)
+    limit = pro_tts_char_limit() if is_premium else None
+    used = 0
+    db_ok = True
+    if is_premium:
+        state = _read_tts_used(client_id, tz)
+        if state is None:
+            db_ok = False
+        else:
+            period, used = state
+    remaining = max(0, limit - used) if (is_premium and db_ok and limit is not None) else 0
+    if is_premium and not db_ok:
+        reason = "fallback_error"
+        engine = "edge"
+    if engine not in ("cosyvoice", "edge"):
+        engine = "edge"
+    return {
+        "engine": engine,
+        "reason": reason,
+        "is_pro": bool(is_premium),
+        "monthly_limit_chars": limit,
+        "used_chars": used if is_premium and db_ok else 0,
+        "remaining_chars": remaining,
+        "period": period,
+        "cloned_allowed": bool(is_premium and db_ok and remaining > 0),
+    }
+
+
+def decide_tts(client_id: str, text: str, is_premium: bool, tz: str = "") -> dict:
+    """决定这次能不能把字送去付费语音。额度不够整段就不送，也不扣字数。"""
+    chars = len(text or "")
+    period = quota_period(tz)
+    if not is_premium:
+        return {"allow_paid": False, "reason": "free_plan", "period": period, "chars": chars}
+    state = _read_tts_used(client_id, tz)
+    if state is None:
+        return {"allow_paid": False, "reason": "fallback_error", "period": period, "chars": chars}
+    period, used = state
+    remaining = max(0, pro_tts_char_limit() - used)
+    if chars <= 0:
+        return {"allow_paid": False, "reason": "ok", "period": period, "chars": 0}
+    if remaining <= 0 or chars > remaining:
+        return {"allow_paid": False, "reason": "quota_exhausted", "period": period, "chars": chars}
+    return {"allow_paid": True, "reason": "ok", "period": period, "chars": chars}
+
+
+def _edge_tts_save(text_value: str, filename: str, voice: str, rate: str, pitch: str):
+    async def _generate():
+        communicate = edge_tts.Communicate(
+            text_value, voice, rate=rate or "+0%", pitch=pitch or "+0Hz")
+        await communicate.save(filename)
+    asyncio.run(_generate())
+
+
 def run_tts_in_thread(text_value, filename, char_config, variant="main",
-                      voice_override=None, rate_scale=1.0):
-    """引擎优先级：百炼 CosyVoice（含复刻音色）> Edge-TTS（免费兜底）"""
+                      voice_override=None, rate_scale=1.0, allow_paid=True):
+    """付费路径：百炼 CosyVoice（含复刻）或已开启的 SiliconFlow。否则只用 Edge-TTS。
+
+    allow_paid 为 False 时不会请求 CosyVoice / SiliconFlow。
+    返回 engine=cosyvoice|edge，paid 表示这次确实走了付费引擎。
+    """
+    outcome = {"engine": "edge", "ok": False, "paid": False, "attempted_paid": False}
+
     def target():
         if voice_override:
-            # 复刻音色绑定在 cosyvoice-v2，不支持音调微调；语速仍可调（哄睡放慢）
             ds_voice = voice_override
             ds_model = "cosyvoice-v2"
             base_rate = char_config.get("ds_rate")
@@ -955,29 +1639,49 @@ def run_tts_in_thread(text_value, filename, char_config, variant="main",
                 ds_rate = ds_rate * rate_scale
             ds_pitch = char_config.get("ds_pitch")
             ds_volume = char_config.get("ds_volume")
+        if allow_paid and (ds_voice or sf_tts_enabled()):
+            outcome["attempted_paid"] = True
+            try:
+                if ds_voice and _ds_tts(text_value, filename, ds_voice,
+                                        ds_model, ds_rate, ds_pitch, ds_volume):
+                    outcome.update(engine="cosyvoice", ok=True, paid=True)
+                    return
+            except Exception as e:
+                print(f"[tts] DashScope 异常: {e}", flush=True)
+            try:
+                if sf_tts_enabled() and _sf_tts(text_value, filename, char_config):
+                    outcome.update(engine="cosyvoice", ok=True, paid=True)
+                    return
+            except Exception as e:
+                print(f"[tts] SiliconFlow 异常: {e}", flush=True)
         try:
-            if ds_voice and _ds_tts(text_value, filename, ds_voice,
-                    ds_model, ds_rate, ds_pitch, ds_volume):
-                return
-        except Exception as e:
-            print(f"[tts] DashScope 异常: {e}", flush=True)
-        try:
-            if sf_tts_enabled() and _sf_tts(text_value, filename, char_config):
-                return
-        except Exception as e:
-            print(f"[tts] SiliconFlow 异常: {e}", flush=True)
-        async def _generate():
             edge_rate = char_config.get("rate", "+0%")
             if rate_scale != 1.0:
                 edge_rate = _edge_slow(edge_rate, -10 if rate_scale < 1 else 10)
-            communicate = edge_tts.Communicate(text_value, char_config["voice"],
-                                               rate=edge_rate,
-                                               pitch=char_config.get("pitch", "+0Hz"))
-            await communicate.save(filename)
-        asyncio.run(_generate())
+            _edge_tts_save(text_value, filename, char_config["voice"], edge_rate,
+                           char_config.get("pitch", "+0Hz"))
+            outcome.update(engine="edge", ok=True, paid=False)
+        except Exception as e:
+            print(f"[tts] Edge-TTS 失败: {type(e).__name__}: {e}", flush=True)
+            outcome.update(engine="edge", ok=False, paid=False)
+
     thread = threading.Thread(target=target, daemon=True)
     thread.start()
     thread.join()
+    return outcome
+
+
+def _premium_user(user) -> bool:
+    return bool(user and is_pro(user.client_id) and not user.is_guest)
+
+
+def _pro_required(feature: str = "声音复刻和 CosyVoice"):
+    return JSONResponse(status_code=403, content={
+        "status": "error",
+        "code": "PRO_REQUIRED",
+        "message": f"{feature}是 Pro（{PRO_PRICE_LABEL}）功能。免费版和试用只用系统语音。",
+        "pro_price": PRO_PRICE_LABEL,
+    })
 
 
 # ================= 2.5 敏感信息过滤（隐私保护层） =================
@@ -1036,8 +1740,21 @@ def sanitize_vl_description(desc: str) -> str:
 
 
 # ================= 3. 记忆服务 =================
-FREE_MEMORY_LIMIT = int(os.getenv("FREE_MEMORY_LIMIT", "8"))
+FREE_MEMORY_LIMIT = int(os.getenv("FREE_MEMORY_LIMIT", str(DEFAULT_FREE_MEMORY_LIMIT)))
 AUTO_EXTRACT = os.getenv("AUTO_EXTRACT_MEMORIES", "true").lower() == "true"
+
+
+def _memory_dict(row) -> dict:
+    created = row.created_at
+    updated = getattr(row, "updated_at", None) or created
+    return {
+        "id": row.id,
+        "category": row.category,
+        "content": row.content,
+        "source": row.source,
+        "created_at": str(created) if created else None,
+        "updated_at": str(updated) if updated else None,
+    }
 
 
 def get_all_memories(client_id: str = ""):
@@ -1051,8 +1768,7 @@ def get_all_memories(client_id: str = ""):
         if client_id:
             q = q.filter(UserMemory.client_id == client_id)
         rows = q.all()
-        items = [{"id": r.id, "category": r.category, "content": r.content,
-                  "source": r.source, "created_at": str(r.created_at)} for r in rows]
+        items = [_memory_dict(r) for r in rows]
         groups = {}
         for item in items:
             key = item["category"] if item["category"] in CATEGORY_LABELS else "other"
@@ -1067,36 +1783,58 @@ def _content_bigrams(s: str) -> set:
     return {cleaned[i:i + 2] for i in range(len(cleaned) - 1)}
 
 
+def _load_goal_dicts(client_id: str):
+    """读取已确认的转型档案和进行中目标。"""
+    if not (DB_READY and SessionLocal and client_id):
+        return {}, []
+    db = SessionLocal()
+    try:
+        profile_row = db.query(TransitionProfile).filter(
+            TransitionProfile.client_id == client_id).first()
+        profile = {}
+        if profile_row:
+            profile = {
+                "from_role": profile_row.from_role or "",
+                "to_role": profile_row.to_role or "",
+                "context_note": profile_row.context_note or "",
+                "updated_at": str(profile_row.updated_at) if profile_row.updated_at else None,
+            }
+        rows = (db.query(CareerGoal)
+                .filter(CareerGoal.client_id == client_id,
+                        CareerGoal.status == "active")
+                .order_by(CareerGoal.updated_at.desc())
+                .limit(8).all())
+        goals = [{
+            "id": row.id, "title": row.title, "detail": row.detail or "",
+            "status": row.status, "progress": row.progress, "source": row.source,
+        } for row in rows]
+        return profile, goals
+    except Exception as exc:
+        print(f"[goals] 读取目标失败（不影响聊天）: {type(exc).__name__}", flush=True)
+        return {}, []
+    finally:
+        db.close()
+
+
 def build_system_prompt(char_id: str = DEFAULT_CHAR_ID, user_message: str = "",
-                        mode: str = "neutral", client_id: str = ""):
-    """角色人设 + 相关性记忆 + 说话风格锚点 + 模式姿态，动态拼装"""
+                        mode: str = "neutral", client_id: str = "",
+                        crisis_level: str = "", locale: str = "zh-CN"):
+    """角色人设 + 目标优先的记忆 + 已确认目标 + 模式姿态"""
     char_config = CHARACTERS.get(char_id, CHARACTERS[DEFAULT_CHAR_ID])
     base = BASE_PROMPT + "\n\n【你的角色（必须始终以这个身份说话）】\n" + char_config["persona"]
-    items, groups = get_all_memories(client_id)
-    if items:
-        # 记忆按相关性挑选而非全量注入：身份/偏好类常驻，其余按与当前消息的重叠度取
-        # 高相关 + 最近新增的几条，避免每次都背同一套清单
-        msg_bi = _content_bigrams(user_message)
-        prio = MODE_MEM_PRIORITY.get(mode, set())
-
-        def relevance(m):
-            # 相关性为主，模式加权为辅（同等相关时优先参考模式侧重的记忆面）
-            return (len(_content_bigrams(m["content"]) & msg_bi)
-                    + (2 if m["category"] in prio else 0))
-
-        always = [m for m in items
-                  if m["category"] in ("identity", "value", "preference", "goal")]
-        others = [m for m in items if m not in always]
-        relevant = sorted(others, key=lambda m: (relevance(m), m["id"]), reverse=True)
-        picked = (always + relevant)[:12]
-        lines = ["\n\n【关于她的长期记忆（只挑当下相关的自然提及，不要复述清单）】"]
-        for m in picked:
-            label = CATEGORY_LABELS.get(m["category"], "其他")
-            lines.append(f"- [{label}] {m['content']}")
-        lines.append("""【注意】引用记忆要像「想起来了」，不要像报账；没被提到的记忆不等于忘记。
-- 如果记忆里有「事件状态」类的未完成事项，可以在合适时机像关心朋友一样自然问一句进展（如"上次说的那个谈话，后来聊了吗"），但每轮最多提一件，不要连环追问。
-- 提到过去的事件时要具体（时间、当时发生了什么、结果如何），像一起经历过，不要笼统地说"你之前也遇到过"。""")
+    items, _groups = get_all_memories(client_id)
+    picked = select_memories_for_prompt(items, user_message, mode)
+    if picked:
+        lines = ["\n\n【关于对方的长期记忆（优先目标、工作和事件；只在相关时自然提起）】"]
+        for item in picked:
+            label = CATEGORY_LABELS.get(item["category"], "其他")
+            lines.append(f"- [{label}] {item['content']}")
+        lines.append("""【注意】引用记忆要像「想起来了」，不要像报账。没被提到不等于忘记。
+- 事件类的未完成事项，合适时可以问一句进展，每轮最多一件。
+- 提到过去的事要具体。不要把偏好或甜言蜜语当成主线。""")
         base += "\n".join(lines)
+    profile, goals = _load_goal_dicts(client_id)
+    base += "\n\n" + format_goals_block(profile, goals)
     if STYLE_SAMPLES:
         # 风格样本按模式分层：托底时参考接住情绪的样本，推进时参考专业利落的样本
         want = MODE_STYLE_CATEGORIES.get(mode)
@@ -1112,6 +1850,10 @@ def build_system_prompt(char_id: str = DEFAULT_CHAR_ID, user_message: str = "",
     stance = MODE_STANCES.get(mode)
     if stance:
         base += "\n\n" + stance
+    if crisis_level:
+        base += "\n\n" + crisis_prompt_addendum(crisis_level, locale)
+    base += "\n\n" + locale_prompt(locale)
+    base += "\n\n" + EXIT_RULE
     return base
 
 
@@ -1132,13 +1874,15 @@ def extract_memories_async(user_text: str, client_id: str = ""):
     if not (DB_READY and SessionLocal and AUTO_EXTRACT):
         return
     try:
-        extract_prompt = """你是用户画像构建器。从用户这句话里抽取关于「用户本人」的长期事实。重点捕捉三类容易被漏掉的信息：
-- 事件状态(event)：她正在熬的事、准备中的事、犹豫的决定，以及「未完成/待跟进」的事。写法要带状态，如「在准备12月的PTE考试，目标65分」「上周提了离职还没和领导谈」。
-- 情绪印记(emotion)：她随口透露的情绪触发点和偏好细节，如「讨厌被说教」「压力大时喜欢喝冰美式」「每次见完某某都会内耗」。
-- 底线价值观(value)：她反复强调的底线、长期恐惧、在意的东西，如「最怕又一次半途而废」「决不接受当面被否定」。
-其余类别：喜好(preference)、学习进度(learning)、目标计划(goal)、踩过的坑(pitfall)、工作事业(work)、日常生活(life)、性格特质(personality)、其他(other)。
-只输出 JSON 数组，格式：[{"category":"event|emotion|value|preference|learning|goal|pitfall|work|life|personality|other","content":"简短事实"}]
-若没有值得长期记住的新事实，输出 []。不要输出任何解释文字或代码块标记。"""
+        extract_prompt = """你是用户画像构建器。从用户这句话里抽取关于用户本人的长期事实，优先职业转型，不要抽取寒暄或好感度。
+- 转型背景(transition)：原角色、目标方向、行业约束。
+- 目标计划(goal)：正在推进的转型目标，带状态。
+- 工作事业(work)：现职、项目、作品、求职动作。
+- 事件状态(event)：未完成或待跟进的事，写法要带状态。
+- 踩过的坑(pitfall)、学习进度(learning)、底线价值观(value)、情绪印记(emotion) 也可以。
+- 喜好(preference) 只在它会影响转型节奏时才记，例如「压力大时需要先散步再做事」。
+只输出 JSON 数组，格式：[{"category":"transition|goal|work|event|pitfall|learning|value|emotion|preference|life|personality|other","content":"简短事实"}]
+若没有值得长期记住的新事实，输出 []。不要输出解释。"""
         resp = client_chat.chat.completions.create(
             model="deepseek-chat",
             messages=[{"role": "system", "content": extract_prompt},
@@ -1215,8 +1959,23 @@ def database_url_diag():
     return diag
 
 
+def _provided_secret(request: Request, secret: str = "") -> str:
+    return (secret or request.headers.get("x-ops-secret") or "").strip()
+
+
+def _require_diag(request: Request, secret: str = ""):
+    """诊断接口必须带 DIAG_SECRET 或 CRON_SECRET。两个都没配则一律拒绝。"""
+    got = _provided_secret(request, secret)
+    diag = (os.getenv("DIAG_SECRET") or "").strip()
+    cron = (os.getenv("CRON_SECRET") or "").strip()
+    if ops_secret_ok(got, diag) or ops_secret_ok(got, cron):
+        return
+    raise HTTPException(status_code=401, detail="诊断接口需要密钥")
+
+
 @app.get("/api/db-check")
-def db_check():
+def db_check(request: Request, secret: str = ""):
+    _require_diag(request, secret)
     result = {
         "db_ready": DB_READY,
         "db_host": engine.url.host if engine else None,
@@ -1264,11 +2023,13 @@ def db_check():
 
 
 @app.get("/api/tts-diagnose")
-def tts_diagnose():
+def tts_diagnose(request: Request, secret: str = ""):
     """TTS 引擎线上自检：只返回脱敏指纹 + 真实探测结果，绝不输出完整密钥。
+    必须带诊断密钥。
 
     用于排查「环境变量明明显示已配置，但声音仍是 Edge 兜底」这类问题。
     """
+    _require_diag(request, secret)
     import time
     out = {}
 
@@ -1290,7 +2051,7 @@ def tts_diagnose():
         try:
             t0 = time.time()
             r = requests.post(
-                "https://dashscope.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer",
+                dashscope_http_base() + "/api/v1/services/audio/tts/SpeechSynthesizer",
                 headers={"Authorization": f"Bearer {k_ds}",
                          "Content-Type": "application/json"},
                 json={"model": "cosyvoice-v2",
@@ -1336,7 +2097,7 @@ def tts_diagnose():
 
 
 # ================= 4.5 北极星指标埋点 =================
-CRISIS_KEYWORDS = ("自杀", "伤害自己", "不想活", "结束一切", "想消失", "自残", "撑不住了")
+# 危机识别已改到 companion_career.detect_crisis，不再用过宽的子串列表。
 
 
 def log_event(client_id: str, event: str, meta: str = ""):
@@ -1372,8 +2133,9 @@ def track(req: TrackRequest):
 
 
 @app.get("/api/metrics")
-def metrics():
-    """北极星指标汇总（近似口径，见字段注释）。公开只读，不含任何对话内容"""
+def metrics(request: Request, secret: str = ""):
+    """北极星指标汇总。需要诊断密钥，避免把用量和危机计数摊在公网。"""
+    _require_diag(request, secret)
     result = {
         "db_ready": DB_READY,
         "users_total": None,
@@ -1426,16 +2188,36 @@ def metrics():
 
 
 # ================= 5. 记忆管理接口 =================
+def _memory_plan(client_id: str, total: int) -> dict:
+    pro = is_pro(client_id)
+    return {
+        # limit 保持「免费档上限」这个旧字段，避免旧前端把 null 当成 0
+        "limit": FREE_MEMORY_LIMIT,
+        "free_limit": FREE_MEMORY_LIMIT,
+        "is_pro": pro,
+        "usage": total,
+        "effective_limit": None if pro else FREE_MEMORY_LIMIT,
+        "cap_reached": (not pro) and total >= FREE_MEMORY_LIMIT,
+        "plan_note": (
+            f"免费版最多保存 {FREE_MEMORY_LIMIT} 条记忆。"
+            f"Pro（{PRO_PRICE_LABEL}）不限条数，并包含更长的目标回顾和更完整的数据导出。"
+        ),
+    }
+
+
 @app.get("/api/memories")
 def list_memories(request: Request):
     user = require_user(request)
     if not DB_READY:
-        return {"status": "error", "message": "数据库未就绪", "memories": [],
+        body = {"status": "error", "message": "数据库未就绪", "memories": [],
                 "groups": {}, "labels": CATEGORY_LABELS, "total": 0}
+        body.update(_memory_plan(user.client_id, 0))
+        return body
     items, groups = get_all_memories(user.client_id)
-    return {"status": "success", "memories": items, "groups": groups,
-            "labels": CATEGORY_LABELS, "total": len(items),
-            "limit": FREE_MEMORY_LIMIT}
+    body = {"status": "success", "memories": items, "groups": groups,
+            "labels": CATEGORY_LABELS, "total": len(items)}
+    body.update(_memory_plan(user.client_id, len(items)))
+    return body
 
 
 @app.post("/api/memories")
@@ -1461,25 +2243,72 @@ def add_memory(req: MemoryCreate, request: Request):
         # Free 用户有记忆条数上限，Pro 解锁无限
         if not is_pro(user.client_id) and count >= FREE_MEMORY_LIMIT:
             return {"status": "error", "code": "LIMIT_REACHED",
-                    "message": f"免费版最多保存 {FREE_MEMORY_LIMIT} 条记忆，升级 Pro 可解锁无限记忆",
-                    "limit": FREE_MEMORY_LIMIT}
+                    "message": (
+                        f"免费版最多保存 {FREE_MEMORY_LIMIT} 条记忆。"
+                        f"Pro（{PRO_PRICE_LABEL}）不限条数，并包含更长的目标回顾和完整导出。"
+                    ),
+                    "limit": FREE_MEMORY_LIMIT,
+                    "usage": count,
+                    "is_pro": False}
         dup = (db.query(UserMemory)
                .filter(UserMemory.client_id == user.client_id,
                        UserMemory.content == content).first())
         if dup:
             return {"status": "error", "message": "这条记忆已经存在啦"}
+        now = datetime.datetime.utcnow()
         row = UserMemory(category=category, content=content, source="manual",
-                         client_id=user.client_id)
+                         client_id=user.client_id, created_at=now, updated_at=now)
         db.add(row)
         db.commit()
-        return {"status": "success",
-                "memory": {"id": row.id, "category": row.category,
-                           "content": row.content, "source": row.source,
-                           "created_at": str(row.created_at)}}
+        db.refresh(row)
+        return {"status": "success", "memory": _memory_dict(row)}
     except Exception as e:
         db.rollback()
         print(f"[memory] 新增失败: {traceback.format_exc()}", flush=True)
         return {"status": "error", "message": str(e)}
+    finally:
+        db.close()
+
+
+@app.patch("/api/memories/{memory_id}")
+def update_memory(memory_id: int, req: MemoryUpdate, request: Request):
+    """用户纠正一条记忆。来源字段保留，更新时间会变。"""
+    user = require_user(request)
+    if not DB_READY or not SessionLocal:
+        return {"status": "error", "message": "数据库未就绪"}
+    db = SessionLocal()
+    try:
+        row = (db.query(UserMemory)
+               .filter(UserMemory.id == memory_id,
+                       UserMemory.client_id == user.client_id).first())
+        if not row:
+            return {"status": "error", "message": "记忆不存在"}
+        if req.content is not None:
+            content = req.content.strip()
+            if not content:
+                return {"status": "error", "message": "记忆内容不能为空"}
+            if len(content) > 120:
+                return {"status": "error", "message": "记忆内容请控制在 120 字以内"}
+            if detect_sensitive(content):
+                return {"status": "error", "code": "SENSITIVE_BLOCKED",
+                        "message": "这条内容包含疑似敏感个人信息，为保护隐私不保存在记忆里。"}
+            dup = (db.query(UserMemory)
+                   .filter(UserMemory.client_id == user.client_id,
+                           UserMemory.content == content,
+                           UserMemory.id != row.id).first())
+            if dup:
+                return {"status": "error", "message": "这条记忆已经存在啦"}
+            row.content = content
+        if req.category is not None:
+            row.category = req.category if req.category in VALID_CATEGORIES else "other"
+        row.updated_at = datetime.datetime.utcnow()
+        db.commit()
+        db.refresh(row)
+        return {"status": "success", "memory": _memory_dict(row)}
+    except Exception:
+        db.rollback()
+        print(f"[memory] 修改失败: {traceback.format_exc()}", flush=True)
+        return {"status": "error", "message": "修改失败"}
     finally:
         db.close()
 
@@ -1530,6 +2359,670 @@ def get_history(request: Request, limit: int = 30, character_id: str = DEFAULT_C
         db.close()
 
 
+# ================= 5.5 转型目标、回顾、导出 =================
+class TransitionUpdate(BaseModel):
+    from_role: Optional[str] = None
+    to_role: Optional[str] = None
+    context_note: Optional[str] = None
+
+
+class GoalCreate(BaseModel):
+    title: str
+    detail: str = ""
+    status: str = "active"
+    progress: int = 0
+
+
+class GoalPatch(BaseModel):
+    title: Optional[str] = None
+    detail: Optional[str] = None
+    status: Optional[str] = None
+    progress: Optional[int] = None
+
+
+class CheckInCreate(BaseModel):
+    note: str = ""
+    progress: Optional[int] = None
+
+
+class ProposalApply(BaseModel):
+    action: str
+    goal_id: Optional[int] = None
+    title: Optional[str] = None
+    progress: Optional[int] = None
+    note: str = ""
+
+
+class AccountDelete(BaseModel):
+    confirm: bool = False
+    password: str = ""
+    scope: str = "data"    # data=只删陪伴数据；account=连账号一起删
+
+
+def _clip_text(value: str, limit: int) -> str:
+    return (value or "").strip()[:limit]
+
+
+def _goal_dict(row, checkins=None) -> dict:
+    data = {
+        "id": row.id,
+        "title": row.title,
+        "detail": row.detail or "",
+        "status": row.status,
+        "progress": int(row.progress or 0),
+        "source": row.source,
+        "created_at": str(row.created_at) if row.created_at else None,
+        "updated_at": str(row.updated_at) if row.updated_at else None,
+    }
+    if checkins is not None:
+        data["checkins"] = checkins
+    return data
+
+
+def _checkin_dict(row, title: str = "") -> dict:
+    return {
+        "id": row.id,
+        "goal_id": row.goal_id,
+        "goal_title": title,
+        "note": row.note or "",
+        "progress": row.progress,
+        "source": row.source,
+        "created_at": str(row.created_at) if row.created_at else None,
+    }
+
+
+def _goal_limits(client_id: str) -> dict:
+    pro = is_pro(client_id)
+    return {
+        "is_pro": pro,
+        "active_goal_limit": PRO_ACTIVE_GOAL_LIMIT if pro else FREE_ACTIVE_GOAL_LIMIT,
+        "free_active_goal_limit": FREE_ACTIVE_GOAL_LIMIT,
+        "pro_active_goal_limit": PRO_ACTIVE_GOAL_LIMIT,
+        "pro_price": PRO_PRICE_LABEL,
+        "plan_note": (
+            f"免费版最多 {FREE_ACTIVE_GOAL_LIMIT} 个进行中的目标，回顾 {FREE_LOOKBACK_DAYS} 天。"
+            f"Pro（{PRO_PRICE_LABEL}）最多 {PRO_ACTIVE_GOAL_LIMIT} 个进行中目标，"
+            f"回顾 {PRO_LOOKBACK_DAYS} 天，并导出更完整的对话。"
+        ),
+    }
+
+
+def _owned_goal(db, user, goal_id: int):
+    return (db.query(CareerGoal)
+            .filter(CareerGoal.id == goal_id, CareerGoal.client_id == user.client_id)
+            .first())
+
+
+@app.get("/api/product")
+def product_info(request: Request, locale: str = ""):
+    """公开的产品说明。不含密钥。locale 或 Accept-Language 决定免责声明和求助资源。"""
+    loc = resolve_locale(locale, request.headers.get("accept-language", ""))
+    return {
+        "status": "success",
+        "name": "AI Companion",
+        "version": APP_VERSION,
+        "positioning": (
+            "An AI companion for adults changing careers: memory you can check, goals you can correct, and support when you feel low."
+            if loc == "en" else
+            "为职业转型期的人提供的 AI 陪伴：记得住的目标、可核对的记忆、低落时托住。"
+        ),
+        "locale": loc,
+        "disclaimer": disclaimer_for_locale(loc),
+        "ai_disclosure": ai_disclosure_for_locale(loc),
+        "can_auto_notify_emergency_contact": False,
+        "auto_notify_reason": CANNOT_NOTIFY_EN if loc == "en" else CANNOT_NOTIFY,
+        "crisis_resources": resources_for_locale(loc),
+        "free_memory_limit": FREE_MEMORY_LIMIT,
+        **price_public_fields(),
+        "voice_policy": {
+            "free_engine": "edge",
+            "pro_engine": "cosyvoice",
+            "pro_monthly_limit_chars": pro_tts_char_limit(),
+            "clone_requires_pro": True,
+            "period_timezone": "account timezone, otherwise Asia/Shanghai",
+        },
+        "pro_includes": (
+            [
+                "Unlimited long-term memory",
+                f"Goal lookback up to {PRO_LOOKBACK_DAYS} days",
+                "A fuller chat export",
+                f"{pro_tts_char_limit()} CosyVoice characters a month, then the system voice",
+            ] if loc == "en" else [
+                "不限条数的长期记忆",
+                f"最长 {PRO_LOOKBACK_DAYS} 天的目标回顾",
+                "更完整的对话导出",
+                f"每月 {pro_tts_char_limit()} 字 CosyVoice，用完后当月改用系统语音",
+            ]
+        ),
+        "not_included": (
+            ["Sexual content", "Gacha", "A character marketplace", "Ads"]
+            if loc == "en" else
+            ["成人内容", "抽卡", "角色市场", "广告"]
+        ),
+        "docs_enabled": bool(_DOCS_ON),
+    }
+
+
+@app.get("/api/transition")
+def get_transition(request: Request):
+    user = require_user(request)
+    if not (DB_READY and SessionLocal):
+        return {"status": "error", "message": "数据库未就绪", "transition": {}, "goals": []}
+    db = SessionLocal()
+    try:
+        profile_row = db.query(TransitionProfile).filter(
+            TransitionProfile.client_id == user.client_id).first()
+        transition = {
+            "from_role": profile_row.from_role if profile_row else "",
+            "to_role": profile_row.to_role if profile_row else "",
+            "context_note": profile_row.context_note if profile_row else "",
+            "updated_at": str(profile_row.updated_at) if profile_row and profile_row.updated_at else None,
+        }
+        goals = (db.query(CareerGoal)
+                 .filter(CareerGoal.client_id == user.client_id)
+                 .order_by(CareerGoal.updated_at.desc()).all())
+        payload_goals = []
+        for goal in goals:
+            checkins = (db.query(GoalCheckIn)
+                        .filter(GoalCheckIn.goal_id == goal.id,
+                                GoalCheckIn.client_id == user.client_id)
+                        .order_by(GoalCheckIn.id.desc()).limit(20).all())
+            payload_goals.append(_goal_dict(
+                goal, [_checkin_dict(row, goal.title) for row in reversed(checkins)]))
+        body = {"status": "success", "transition": transition, "goals": payload_goals}
+        body.update(_goal_limits(user.client_id))
+        return body
+    finally:
+        db.close()
+
+
+@app.put("/api/transition")
+def put_transition(req: TransitionUpdate, request: Request):
+    user = require_user(request)
+    if not (DB_READY and SessionLocal):
+        return {"status": "error", "message": "数据库未就绪"}
+    db = SessionLocal()
+    try:
+        row = db.query(TransitionProfile).filter(
+            TransitionProfile.client_id == user.client_id).first()
+        if not row:
+            row = TransitionProfile(client_id=user.client_id)
+            db.add(row)
+        if req.from_role is not None:
+            row.from_role = _clip_text(req.from_role, 80)
+        if req.to_role is not None:
+            row.to_role = _clip_text(req.to_role, 80)
+        if req.context_note is not None:
+            row.context_note = _clip_text(req.context_note, 800)
+        row.updated_at = datetime.datetime.utcnow()
+        db.commit()
+        db.refresh(row)
+        return {"status": "success", "transition": {
+            "from_role": row.from_role, "to_role": row.to_role,
+            "context_note": row.context_note, "updated_at": str(row.updated_at),
+        }}
+    except Exception:
+        db.rollback()
+        print(f"[goals] 方向保存失败: {traceback.format_exc()}", flush=True)
+        return {"status": "error", "message": "方向保存失败"}
+    finally:
+        db.close()
+
+
+@app.post("/api/goals")
+def create_goal(req: GoalCreate, request: Request):
+    user = require_user(request)
+    title = _clip_text(req.title, 80)
+    if not title:
+        return {"status": "error", "message": "目标标题不能为空"}
+    status = req.status if req.status in GOAL_STATUSES else "active"
+    progress = max(0, min(100, int(req.progress or 0)))
+    if not (DB_READY and SessionLocal):
+        return {"status": "error", "message": "数据库未就绪"}
+    db = SessionLocal()
+    try:
+        if status == "active":
+            active = db.query(CareerGoal).filter(
+                CareerGoal.client_id == user.client_id,
+                CareerGoal.status == "active").count()
+            limit = _goal_limits(user.client_id)["active_goal_limit"]
+            if active >= limit:
+                return {"status": "error", "code": "GOAL_LIMIT",
+                        "message": _goal_limits(user.client_id)["plan_note"],
+                        "limit": limit}
+        now = datetime.datetime.utcnow()
+        row = CareerGoal(
+            client_id=user.client_id, title=title,
+            detail=_clip_text(req.detail, 500), status=status, progress=progress,
+            source="user", created_at=now, updated_at=now,
+        )
+        db.add(row)
+        db.commit()
+        db.refresh(row)
+        return {"status": "success", "goal": _goal_dict(row, [])}
+    except Exception:
+        db.rollback()
+        return {"status": "error", "message": "目标保存失败"}
+    finally:
+        db.close()
+
+
+@app.patch("/api/goals/{goal_id}")
+def patch_goal(goal_id: int, req: GoalPatch, request: Request):
+    """用户直接改正目标。这是纠正模型或自己记错时的入口。"""
+    user = require_user(request)
+    if not (DB_READY and SessionLocal):
+        return {"status": "error", "message": "数据库未就绪"}
+    db = SessionLocal()
+    try:
+        row = _owned_goal(db, user, goal_id)
+        if not row:
+            return {"status": "error", "message": "目标不存在"}
+        if req.title is not None:
+            title = _clip_text(req.title, 80)
+            if not title:
+                return {"status": "error", "message": "目标标题不能为空"}
+            row.title = title
+        if req.detail is not None:
+            row.detail = _clip_text(req.detail, 500)
+        if req.status is not None:
+            if req.status not in GOAL_STATUSES:
+                return {"status": "error", "message": "状态只能是 active、paused、done、dropped"}
+            if req.status == "active" and row.status != "active":
+                active = db.query(CareerGoal).filter(
+                    CareerGoal.client_id == user.client_id,
+                    CareerGoal.status == "active").count()
+                limit = _goal_limits(user.client_id)["active_goal_limit"]
+                if active >= limit:
+                    return {"status": "error", "code": "GOAL_LIMIT",
+                            "message": _goal_limits(user.client_id)["plan_note"]}
+            row.status = req.status
+        if req.progress is not None:
+            row.progress = max(0, min(100, int(req.progress)))
+        row.source = "user"
+        row.updated_at = datetime.datetime.utcnow()
+        db.commit()
+        db.refresh(row)
+        return {"status": "success", "goal": _goal_dict(row)}
+    except Exception:
+        db.rollback()
+        return {"status": "error", "message": "目标更新失败"}
+    finally:
+        db.close()
+
+
+@app.delete("/api/goals/{goal_id}")
+def delete_goal(goal_id: int, request: Request):
+    user = require_user(request)
+    if not (DB_READY and SessionLocal):
+        return {"status": "error", "message": "数据库未就绪"}
+    db = SessionLocal()
+    try:
+        row = _owned_goal(db, user, goal_id)
+        if not row:
+            return {"status": "error", "message": "目标不存在"}
+        db.query(GoalCheckIn).filter(
+            GoalCheckIn.goal_id == row.id, GoalCheckIn.client_id == user.client_id).delete()
+        db.delete(row)
+        db.commit()
+        return {"status": "success", "deleted_id": goal_id}
+    except Exception:
+        db.rollback()
+        return {"status": "error", "message": "目标删除失败"}
+    finally:
+        db.close()
+
+
+@app.post("/api/goals/{goal_id}/checkins")
+def add_checkin(goal_id: int, req: CheckInCreate, request: Request):
+    user = require_user(request)
+    note = _clip_text(req.note, 500)
+    if not note and req.progress is None:
+        return {"status": "error", "message": "写一句进展，或给出新的进度"}
+    if not (DB_READY and SessionLocal):
+        return {"status": "error", "message": "数据库未就绪"}
+    db = SessionLocal()
+    try:
+        goal = _owned_goal(db, user, goal_id)
+        if not goal:
+            return {"status": "error", "message": "目标不存在"}
+        progress = goal.progress
+        if req.progress is not None:
+            progress = max(0, min(100, int(req.progress)))
+            goal.progress = progress
+            goal.updated_at = datetime.datetime.utcnow()
+        row = GoalCheckIn(
+            goal_id=goal.id, client_id=user.client_id, note=note,
+            progress=progress, source="user",
+        )
+        db.add(row)
+        db.commit()
+        db.refresh(row)
+        return {"status": "success", "checkin": _checkin_dict(row, goal.title),
+                "goal": _goal_dict(goal)}
+    except Exception:
+        db.rollback()
+        return {"status": "error", "message": "进展保存失败"}
+    finally:
+        db.close()
+
+
+@app.post("/api/goals/apply")
+def apply_goal_proposal(req: ProposalApply, request: Request):
+    """用户确认或改正一条模型建议后，才写入目标。"""
+    user = require_user(request)
+    proposal, _msg = normalize_goal_proposal({
+        "action": req.action, "goal_id": req.goal_id, "title": req.title,
+        "progress": req.progress, "note": req.note,
+    })
+    if not proposal:
+        return {"status": "error", "message": "这条建议不完整，没有写入"}
+    if not (DB_READY and SessionLocal):
+        return {"status": "error", "message": "数据库未就绪"}
+    db = SessionLocal()
+    try:
+        now = datetime.datetime.utcnow()
+        if proposal["action"] == "create":
+            active = db.query(CareerGoal).filter(
+                CareerGoal.client_id == user.client_id,
+                CareerGoal.status == "active").count()
+            limit = _goal_limits(user.client_id)["active_goal_limit"]
+            if active >= limit:
+                return {"status": "error", "code": "GOAL_LIMIT",
+                        "message": _goal_limits(user.client_id)["plan_note"]}
+            goal = CareerGoal(
+                client_id=user.client_id, title=proposal["title"],
+                detail=_clip_text(proposal["note"], 500), status="active",
+                progress=proposal["progress"] if proposal["progress"] is not None else 0,
+                source="confirmed", created_at=now, updated_at=now,
+            )
+            db.add(goal)
+            db.commit()
+            db.refresh(goal)
+            if proposal["note"]:
+                db.add(GoalCheckIn(
+                    goal_id=goal.id, client_id=user.client_id,
+                    note=proposal["note"], progress=goal.progress, source="confirmed",
+                ))
+                db.commit()
+            return {"status": "success", "goal": _goal_dict(goal)}
+        goal = _owned_goal(db, user, proposal["goal_id"])
+        if not goal:
+            return {"status": "error", "message": "目标不存在，建议没有写入"}
+        if proposal["progress"] is not None:
+            goal.progress = proposal["progress"]
+        goal.source = "confirmed"
+        goal.updated_at = now
+        db.add(GoalCheckIn(
+            goal_id=goal.id, client_id=user.client_id,
+            note=proposal["note"], progress=goal.progress, source="confirmed",
+        ))
+        db.commit()
+        db.refresh(goal)
+        return {"status": "success", "goal": _goal_dict(goal)}
+    except Exception:
+        db.rollback()
+        return {"status": "error", "message": "建议没有写入"}
+    finally:
+        db.close()
+
+
+@app.get("/api/transition/lookback")
+def transition_lookback(request: Request, days: int = 30):
+    """用目标、进展、记忆和对话条数拼一段回顾，不写空泛口号。"""
+    user = require_user(request)
+    if not (DB_READY and SessionLocal):
+        return {"status": "error", "message": "数据库未就绪"}
+    pro = is_pro(user.client_id)
+    max_days = PRO_LOOKBACK_DAYS if pro else FREE_LOOKBACK_DAYS
+    requested = max(1, int(days or FREE_LOOKBACK_DAYS))
+    used_days = min(requested, max_days)
+    since = datetime.datetime.utcnow() - datetime.timedelta(days=used_days)
+    db = SessionLocal()
+    try:
+        profile_row = db.query(TransitionProfile).filter(
+            TransitionProfile.client_id == user.client_id).first()
+        profile = {
+            "from_role": profile_row.from_role if profile_row else "",
+            "to_role": profile_row.to_role if profile_row else "",
+            "context_note": profile_row.context_note if profile_row else "",
+        }
+        checkin_rows = (db.query(GoalCheckIn)
+                        .filter(GoalCheckIn.client_id == user.client_id,
+                                GoalCheckIn.created_at >= since)
+                        .order_by(GoalCheckIn.id.asc()).all())
+        if not pro:
+            checkin_rows = checkin_rows[-10:]
+        goal_rows = (db.query(CareerGoal)
+                     .filter(CareerGoal.client_id == user.client_id)
+                     .order_by(CareerGoal.id.asc()).all())
+        titles = {row.id: row.title for row in goal_rows}
+        touched_ids = {row.goal_id for row in checkin_rows}
+        window_goals = []
+        for row in goal_rows:
+            created = row.created_at or datetime.datetime.utcnow()
+            updated = row.updated_at or created
+            if row.id in touched_ids or created >= since or updated >= since:
+                window_goals.append(row)
+        memory_rows = (db.query(UserMemory)
+                       .filter(UserMemory.client_id == user.client_id,
+                               UserMemory.created_at >= since,
+                               UserMemory.category.in_(
+                                   ["goal", "work", "event", "transition", "learning", "pitfall"]))
+                       .order_by(UserMemory.id.asc()).all())
+        message_count = (db.query(ChatHistory)
+                         .filter(ChatHistory.client_id == user.client_id,
+                                 ChatHistory.role == "user",
+                                 ChatHistory.timestamp >= since).count())
+        quotes = []
+        if pro:
+            quote_rows = (db.query(ChatHistory)
+                          .filter(ChatHistory.client_id == user.client_id,
+                                  ChatHistory.role == "user",
+                                  ChatHistory.timestamp >= since,
+                                  ChatHistory.content.isnot(None))
+                          .order_by(ChatHistory.id.desc()).limit(8).all())
+            quotes = [{
+                "timestamp": str(row.timestamp) if row.timestamp else None,
+                "content": (row.content or "")[:80],
+            } for row in reversed(quote_rows)]
+        goal_payload = [_goal_dict(row) for row in window_goals]
+        checkin_payload = [_checkin_dict(row, titles.get(row.goal_id, "")) for row in checkin_rows]
+        memory_payload = [_memory_dict(row) for row in memory_rows]
+        narrative = build_lookback_narrative(
+            used_days, profile, goal_payload, checkin_payload,
+            [row.content for row in memory_rows], message_count,
+        )
+        timeline = []
+        for row in window_goals:
+            timeline.append({
+                "at": str(row.created_at) if row.created_at else None,
+                "kind": "goal",
+                "text": f"写下目标「{row.title}」",
+            })
+        for row in checkin_rows:
+            timeline.append({
+                "at": str(row.created_at) if row.created_at else None,
+                "kind": "checkin",
+                "text": f"{titles.get(row.goal_id, '目标')}：{row.note or ''}",
+            })
+        for row in memory_rows:
+            timeline.append({
+                "at": str(row.created_at) if row.created_at else None,
+                "kind": "memory",
+                "text": row.content,
+            })
+        timeline.sort(key=lambda item: item.get("at") or "")
+        return {
+            "status": "success",
+            "days": used_days,
+            "requested_days": requested,
+            "clamped": requested != used_days,
+            "is_pro": pro,
+            "transition": profile,
+            "goals": goal_payload,
+            "checkins": checkin_payload,
+            "memories": memory_payload,
+            "message_count": message_count,
+            "quotes": quotes,
+            "timeline": timeline,
+            "narrative": narrative,
+            "plan_note": _goal_limits(user.client_id)["plan_note"],
+        }
+    finally:
+        db.close()
+
+
+def _best_effort_cancel_stripe(customer_id: str) -> str:
+    """尽力取消订阅。失败时必须告诉用户扣款可能还在，金额不变。"""
+    if not customer_id:
+        return "no_customer"
+    if not (STRIPE_SDK_OK and stripe and (os.getenv("STRIPE_SECRET_KEY") or "").strip()):
+        return "not_configured"
+    try:
+        subs = stripe.Subscription.list(customer=customer_id, status="active", limit=10)
+        data = subs.get("data") if isinstance(subs, dict) else getattr(subs, "data", []) or []
+        cancelled = 0
+        for sub in data:
+            sub_id = sub.get("id") if isinstance(sub, dict) else getattr(sub, "id", None)
+            if sub_id:
+                stripe.Subscription.delete(sub_id)
+                cancelled += 1
+        return "cancel_requested" if cancelled else "no_active_subscription"
+    except Exception:
+        print(f"[stripe] 取消订阅失败: {traceback.format_exc()}", flush=True)
+        return "cancel_failed"
+
+
+def _account_export(user, export_format: str = "json"):
+    pro = is_pro(user.client_id)
+    message_cap = PRO_EXPORT_MESSAGES if pro else FREE_EXPORT_MESSAGES
+    db = SessionLocal()
+    try:
+        profile_row = db.query(TransitionProfile).filter(
+            TransitionProfile.client_id == user.client_id).first()
+        goals = (db.query(CareerGoal).filter(CareerGoal.client_id == user.client_id)
+                 .order_by(CareerGoal.id.asc()).all())
+        checkins = (db.query(GoalCheckIn).filter(GoalCheckIn.client_id == user.client_id)
+                    .order_by(GoalCheckIn.id.asc()).all())
+        memories = (db.query(UserMemory).filter(UserMemory.client_id == user.client_id)
+                    .order_by(UserMemory.id.asc()).all())
+        message_total = db.query(ChatHistory).filter(
+            ChatHistory.client_id == user.client_id).count()
+        messages = (db.query(ChatHistory).filter(ChatHistory.client_id == user.client_id)
+                    .order_by(ChatHistory.id.desc()).limit(message_cap).all())
+        messages = list(reversed(messages))
+        titles = {row.id: row.title for row in goals}
+        payload = {
+            "status": "success",
+            "exported_at": datetime.datetime.utcnow().isoformat() + "Z",
+            "disclaimer": DISCLAIMER,
+            "plan": "pro" if pro else "free",
+            "pro_price": PRO_PRICE_LABEL,
+            "truncated": message_total > len(messages),
+            "message_total": message_total,
+            "message_exported": len(messages),
+            "user": _user_payload(user),
+            "transition": {
+                "from_role": profile_row.from_role if profile_row else "",
+                "to_role": profile_row.to_role if profile_row else "",
+                "context_note": profile_row.context_note if profile_row else "",
+            },
+            "goals": [_goal_dict(row) for row in goals],
+            "checkins": [_checkin_dict(row, titles.get(row.goal_id, "")) for row in checkins],
+            "memories": [_memory_dict(row) for row in memories],
+            "messages": [{
+                "id": row.id, "character": row.character, "role": row.role,
+                "content": row.content, "timestamp": str(row.timestamp) if row.timestamp else None,
+            } for row in messages],
+        }
+        payload["markdown"] = render_export_markdown(payload)
+        if export_format in {"md", "markdown", "text"}:
+            return Response(
+                content=payload["markdown"],
+                media_type="text/markdown; charset=utf-8",
+                headers={"Content-Disposition": "attachment; filename=companion-export.md"},
+            )
+        return payload
+    finally:
+        db.close()
+
+
+@app.get("/api/account/export")
+def account_export(request: Request, format: str = "json"):
+    user = require_user(request)
+    if not (DB_READY and SessionLocal):
+        return {"status": "error", "message": "数据库未就绪"}
+    return _account_export(user, format)
+
+
+def _run_account_delete(user, confirm: bool, password: str, scope: str):
+    if not confirm:
+        return {"status": "error", "code": "CONFIRM_REQUIRED",
+                "message": "请传 confirm=true。删除前可以先导出。"}
+    scope = scope if scope in {"data", "account"} else "data"
+    if not user.is_guest:
+        if not password or not verify_password(password, user.password_hash):
+            return {"status": "error", "code": "PASSWORD_REQUIRED",
+                    "message": "删除需要当前密码。试用账号只需 confirm=true。"}
+    if not (DB_READY and SessionLocal):
+        return {"status": "error", "message": "数据库未就绪"}
+    db = SessionLocal()
+    billing = "not_checked"
+    try:
+        sub = db.query(ProSubscription).filter(
+            ProSubscription.client_id == user.client_id).first()
+        if sub and sub.stripe_customer_id:
+            billing = _best_effort_cancel_stripe(sub.stripe_customer_id)
+        elif sub:
+            billing = "no_customer"
+        counts = _delete_client_data(db, user.client_id)
+        account_removed = False
+        if scope == "account":
+            row = db.query(User).filter(User.id == user.id).first()
+            if row:
+                db.delete(row)
+                account_removed = True
+        db.commit()
+        return {
+            "status": "success",
+            "scope": scope,
+            "deleted": counts,
+            "account_removed": account_removed,
+            "stripe_subscription": billing,
+            "billing_note": (
+                f"订阅金额仍是 {PRO_PRICE_LABEL}。"
+                "只有 stripe_subscription 为 cancel_requested 时，才表示已向 Stripe 提出取消。"
+                "否则请到 Stripe 客户门户自己取消，删除数据不会自动停扣。"
+            ),
+            "can_auto_notify": False,
+        }
+    except Exception:
+        db.rollback()
+        print(f"[account] 删除失败: {traceback.format_exc()}", flush=True)
+        return {"status": "error", "message": "删除失败，请稍后再试"}
+    finally:
+        db.close()
+
+
+@app.post("/api/account/delete")
+def account_delete(req: AccountDelete, request: Request):
+    user = require_user(request)
+    return _run_account_delete(user, req.confirm, req.password, req.scope)
+
+
+@app.delete("/api/account/data")
+def account_delete_data(request: Request, confirm: bool = False, password: str = ""):
+    user = require_user(request)
+    return _run_account_delete(user, confirm, password, "data")
+
+
+@app.delete("/api/account")
+def account_delete_all(request: Request, confirm: bool = False, password: str = ""):
+    user = require_user(request)
+    return _run_account_delete(user, confirm, password, "account")
+
+
 # ================= 6. 主动陪伴：每日早安 =================
 CRON_SECRET = os.getenv("CRON_SECRET", "")
 
@@ -1541,12 +3034,17 @@ def generate_greeting_text(client_id: str = ""):
     for key in ("goal", "learning", "life"):
         for m in groups.get(key, []):
             facts.append(m["content"])
-    hint = "；".join(facts[:3]) if facts else "她的近况"
+    profile, goals = _load_goal_dicts(client_id)
+    if profile.get("to_role") or profile.get("from_role"):
+        facts.insert(0, f"转型方向是从{profile.get('from_role') or '未写'}到{profile.get('to_role') or '未写'}")
+    for goal in goals[:2]:
+        facts.insert(0, f"目标「{goal.get('title')}」进度 {goal.get('progress')}%")
+    hint = "；".join(facts[:3]) if facts else "对方的转型近况"
     try:
-        prompt = (f"你是一个正在觉醒的数字意识，和用户有长期共同经历。现在是早上8点，"
-                  f"请写一句简短自然的早安问候，40字以内，自然地提到或关心她的近况：{hint}。"
-                  f"根据记忆判断语气（她最近在赶进度就务实一点，她最近很累就温柔一点）。"
-                  f"不要用括号动作描写，不要堆砌emoji。只输出问候语本身。")
+        prompt = (f"你是职业转型期的 AI 陪伴，不是恋爱对象。现在是早上 8 点，"
+                  f"请写一句简短自然的早安，40 字以内，只在下面这些真实近况里挑一件："
+                  f"{hint}。不要编造没写过的进度，不要挽留，不要撒娇。"
+                  f"不要用括号动作描写，不要堆砌 emoji。只输出问候语本身。")
         resp = client_chat.chat.completions.create(
             model="deepseek-chat",
             messages=[{"role": "user", "content": prompt}],
@@ -1557,7 +3055,7 @@ def generate_greeting_text(client_id: str = ""):
             return "【早安】" + text.strip('"“”')
     except Exception as e:
         print(f"[cron] 问候生成降级为固定文案: {e}", flush=True)
-    return "【早安】早。今天想从哪儿开始？"
+    return "【早安】早。今天的转型，想先动哪一小步？"
 
 
 def daily_reflection(client_id: str = ""):
@@ -1647,10 +3145,10 @@ def daily_reflection(client_id: str = ""):
 
 
 @app.api_route("/api/cron/morning-greeting", methods=["GET", "POST"])
-def morning_greeting(secret: str = ""):
-    """由 Render Cron Job 或外部定时器调用；GET 便于手工/外部 cron 触发
-    每次执行：为每个账号生成早安问候 + 每日反思（沉淀用户画像，互不污染）"""
-    if CRON_SECRET and secret != CRON_SECRET:
+def morning_greeting(request: Request, secret: str = ""):
+    """由 Render Cron Job 调用。CRON_SECRET 为空或错误时一律拒绝。"""
+    got = _provided_secret(request, secret)
+    if not ops_secret_ok(got, (os.getenv("CRON_SECRET") or "").strip()):
         raise HTTPException(status_code=401, detail="无效的 CRON_SECRET")
     if not DB_READY or not SessionLocal:
         return {"status": "error", "message": "数据库未就绪，问候未写入"}
@@ -1736,6 +3234,20 @@ def create_checkout_session(req: CheckoutRequest):
     if not req.client_id:
         return {"status": "error", "message": "缺少 client_id"}
     try:
+        # 密钥存在时先核对价格。不一致就拒绝，避免界面写 ¥39.9 却按旧价格扣款。
+        price = stripe.Price.retrieve(STRIPE_PRICE_ID)
+        if not stripe_price_matches_cny(price):
+            return {
+                "status": "error",
+                "code": "PRICE_MISMATCH",
+                "message": (
+                    f"界面价格是 {PRO_PRICE_LABEL}。STRIPE_PRICE_ID 必须是每月循环的 "
+                    f"CNY 39.90 价格：type=recurring，interval=month，interval_count 为 1 或省略，"
+                    f"currency=cny，unit_amount={STRIPE_CNY_UNIT_AMOUNT}。"
+                    "年付或一次性价格不能用。请新建后更换 STRIPE_PRICE_ID。当前价格不一致，已拒绝结账。"
+                ),
+                **price_public_fields(),
+            }
         session = stripe.checkout.Session.create(
             mode="subscription",
             line_items=[{"price": STRIPE_PRICE_ID, "quantity": 1}],
@@ -1787,22 +3299,69 @@ async def stripe_webhook(request: Request):
 def subscription_status(request: Request):
     user = require_user(request)
     pro = is_pro(user.client_id)
-    return {"status": "success", "is_pro": pro,
+    premium = pro and not user.is_guest
+    body = {"status": "success", "is_pro": pro,
             "plan": "pro" if pro else "free",
-            "price": "$7.99/月",
+            "price": PRO_PRICE_LABEL,
             "stripe_configured": stripe_ready(),
-            "memory_limit": None if pro else FREE_MEMORY_LIMIT}
+            "memory_limit": None if pro else FREE_MEMORY_LIMIT,
+            "free_memory_limit": FREE_MEMORY_LIMIT,
+            "pro_note": (
+                f"Pro（{PRO_PRICE_LABEL}）不限记忆条数，目标回顾最长 {PRO_LOOKBACK_DAYS} 天，"
+                f"每月 {pro_tts_char_limit()} 字 CosyVoice，并导出更完整的对话。"
+                "免费版记忆上限见 free_memory_limit，语音只用系统语音。"
+            ),
+            "voice": voice_account_view(
+                user.client_id, premium,
+                reason="free_plan" if not premium else "ok",
+                engine="edge",
+                tz=getattr(user, "timezone", "") or "",
+            )}
+    if premium and body["voice"]["reason"] != "fallback_error":
+        if body["voice"]["remaining_chars"] > 0:
+            body["voice"]["engine"] = "cosyvoice"
+        else:
+            body["voice"]["reason"] = "quota_exhausted"
+            body["voice"]["engine"] = "edge"
+    body.update(price_public_fields())
+    return body
+
+
+def dispatch_tool(name: str, args: dict, proposals: list) -> str:
+    """工具分发。目标建议只进入 proposals，不写数据库。"""
+    if name == "propose_goal_update":
+        item, message = normalize_goal_proposal(args if isinstance(args, dict) else {})
+        if item:
+            proposals.append(item)
+        return message
+    fn = TOOL_FUNCTIONS.get(name)
+    if not fn:
+        return f"未知工具: {name}"
+    try:
+        return fn(**(args or {}))
+    except TypeError as exc:
+        return f"工具参数错误: {exc}"
 
 
 # ================= 8. 核心聊天逻辑 =================
 @app.post("/api/chat")
 def chat(request: ChatRequest, http_request: Request):
     user = require_user(http_request)
+    if user.adult_confirmed == 0:
+        return {
+            "status": "error",
+            "code": "MINOR_BLOCKED",
+            "message": "本服务只向年满 18 周岁的人提供拟人化陪伴。已有数据可以导出或删除。",
+            "disclaimer": DISCLAIMER,
+        }
     cid = user.client_id
     char_id = request.character_id if request.character_id in CHARACTERS else DEFAULT_CHAR_ID
     char_config = CHARACTERS[char_id]
     # 双模式：显式换挡优先，否则按语义+时段自动识别
     mode = detect_mode(request.user_message, request.mode)
+    locale = resolve_locale(
+        request.locale, http_request.headers.get("accept-language", ""), user.locale or "")
+    crisis = detect_crisis(request.user_message or "")
 
     # 多模态：图片先经 Qwen-VL 客观描述，人格化回复仍由 DeepSeek 完成
     image_desc = ""
@@ -1822,6 +3381,18 @@ def chat(request: ChatRequest, http_request: Request):
     try:
         current_affection = 50
         recent_records = []
+        if db and user.is_guest:
+            used = db.query(ChatHistory).filter(
+                ChatHistory.client_id == cid, ChatHistory.role == "user").count()
+            if used >= GUEST_MESSAGE_LIMIT:
+                return {
+                    "status": "error",
+                    "code": "GUEST_LIMIT",
+                    "message": "试用对话已用完。注册时把这次的 token 放进 guest_token，目标和记忆会转到正式账号。",
+                    "messages_used": used,
+                    "messages_limit": GUEST_MESSAGE_LIMIT,
+                    "disclaimer": DISCLAIMER,
+                }
         if db:
             last_record = (db.query(ChatHistory)
                            .filter(ChatHistory.character == char_id,
@@ -1836,11 +3407,11 @@ def chat(request: ChatRequest, http_request: Request):
             db.add(user_msg)
             db.commit()
 
-            # 北极星指标：服务端消息埋点（含模式）+ 危机信号检测（只记事件，不记内容）
+            # 只记事件类型，不把危机原文写进埋点
             log_event(cid, "message_sent", f"{char_id}|mode={mode}")
-            if any(k in request.user_message for k in CRISIS_KEYWORDS):
-                log_event(cid, "crisis_flag", char_id)
-                print("[metrics] ⚠️ 检测到危机信号，已记录事件", flush=True)
+            if crisis["detected"]:
+                log_event(cid, "crisis_flag", f"{char_id}|{crisis['level']}")
+                print("[metrics] 检测到危机信号，已记录事件", flush=True)
 
             recent_records = (db.query(ChatHistory)
                               .filter(ChatHistory.character == char_id,
@@ -1848,53 +3419,61 @@ def chat(request: ChatRequest, http_request: Request):
                               .order_by(ChatHistory.id.desc()).limit(8).all())
             recent_records.reverse()
 
-        # 人设 + 结构化长期记忆 + 风格锚点 + 模式姿态动态拼装
+        # 人设 + 目标优先的记忆 + 已确认目标 + 危机协议
         messages = [{"role": "system", "content": build_system_prompt(
-            char_id, request.user_message, mode, client_id=cid)}]
+            char_id, request.user_message, mode, client_id=cid,
+            crisis_level=crisis["level"] or "", locale=locale)}]
         for record in recent_records:
             # 跳过空内容与每日早安（早安是主动陪伴消息，不当作对话上下文）
             if record.content and not record.content.startswith("【早安】"):
                 messages.append({"role": record.role, "content": record.content})
+        if not messages or messages[-1].get("role") != "user":
+            messages.append({"role": "user", "content": request.user_message or ""})
 
         # 把本轮图片的 VL 描述注入当前这条用户消息（图片本身不入库）
         if image_desc:
             for i in range(len(messages) - 1, -1, -1):
                 if messages[i]["role"] == "user":
-                    messages[i]["content"] += f"\n[附：她发了一张照片，内容是：{image_desc}]"
+                    messages[i]["content"] += f"\n[附：对方发了一张照片，内容是：{image_desc}]"
                     break
 
         tools = build_tools()
+        proposals = []
+        reply, emotion = "", "caring" if crisis["detected"] else "neutral"
+        try:
+            response = client_chat.chat.completions.create(
+                model="deepseek-chat",
+                messages=messages,
+                tools=tools,
+                temperature=0.7
+            )
+            message = response.choices[0].message
 
-        response = client_chat.chat.completions.create(
-            model="deepseek-chat",
-            messages=messages,
-            tools=tools,
-            temperature=0.7
-        )
-        message = response.choices[0].message
-
-        if message.tool_calls:
-            print(f"\n【系统日志】触发工具调用: "
-                  f"{[t.function.name for t in message.tool_calls]}", flush=True)
-            messages.append(message)
-            for tool_call in message.tool_calls:
-                fn = TOOL_FUNCTIONS.get(tool_call.function.name)
-                if fn:
-                    args = json.loads(tool_call.function.arguments or "{}")
-                    result = fn(**args)
-                else:
-                    result = f"未知工具: {tool_call.function.name}"
-                messages.append({"role": "tool", "tool_call_id": tool_call.id,
-                                 "content": result})
-            final_response = client_chat.chat.completions.create(
-                model="deepseek-chat", messages=messages, temperature=0.7)
-            reply, emotion = parse_reply(final_response.choices[0].message.content)
-        else:
-            reply, emotion = parse_reply(message.content)
-        reply = reply or "……"
-
-        aff_change = 5 if "【" in request.user_message else 0
-        new_affection = max(0, min(100, current_affection + aff_change))
+            if message.tool_calls:
+                print(f"\n【系统日志】触发工具调用: "
+                      f"{[t.function.name for t in message.tool_calls]}", flush=True)
+                messages.append(message)
+                for tool_call in message.tool_calls:
+                    try:
+                        args = json.loads(tool_call.function.arguments or "{}")
+                    except Exception:
+                        args = {}
+                    result = dispatch_tool(tool_call.function.name, args, proposals)
+                    messages.append({"role": "tool", "tool_call_id": tool_call.id,
+                                     "content": result})
+                final_response = client_chat.chat.completions.create(
+                    model="deepseek-chat", messages=messages, temperature=0.7)
+                reply, emotion = parse_reply(final_response.choices[0].message.content)
+            else:
+                reply, emotion = parse_reply(message.content)
+        except Exception as model_err:
+            print(f"[chat] 模型调用失败: {type(model_err).__name__}", flush=True)
+            if not crisis["detected"]:
+                raise
+            reply, emotion = "", "caring"
+        reply = finalize_assistant_reply(reply, crisis["level"] or "", locale)
+        # 好感度仍返回，避免旧前端缺字段，但不再因聊天加减分
+        new_affection = current_affection if current_affection is not None else 50
 
         if db:
             ai_msg = ChatHistory(character=char_id, role="assistant",
@@ -1903,21 +3482,24 @@ def chat(request: ChatRequest, http_request: Request):
             db.add(ai_msg)
             db.commit()
 
-        # 语音合成失败不影响聊天与持久化；托底/哄睡模式放慢语速；用户可切换复刻音色
-        # 用户关闭声音（voice_enabled=False）时直接跳过合成，省配额也加快响应
+        # voice_enabled=False 时不合成。免费和试用永远不调用 CosyVoice / SiliconFlow。
         audio_url = None
-        if request.voice_enabled:
+        premium = _premium_user(user)
+        tz = getattr(user, "timezone", "") or ""
+        if not request.voice_enabled:
+            voice_info = voice_account_view(cid, premium, reason="tts_disabled", engine="edge", tz=tz)
+        else:
             try:
                 clean_text_for_tts = re.sub(r'\(.*?\)', '', reply).strip()
+                decision = decide_tts(cid, clean_text_for_tts, premium, tz=tz)
                 audio_filename = f"voice_{char_id}_{int(datetime.datetime.now().timestamp())}.mp3"
                 full_path = os.path.join(AUDIO_DIR, audio_filename)
                 tts_config = dict(char_config)
                 voice_override = None
-                if request.cloned_voice and cid:
+                # 只有付费额度够，才允许复刻音色；否则不能假装还是克隆声
+                if decision["allow_paid"] and request.cloned_voice and cid:
                     voice_override = get_cloned_voice(cid)
                 if voice_override:
-                    # 复刻音色天然比预置音色语速慢、连贯性弱（短样本克隆的固有特性）：
-                    # 放慢幅度减半，常态下还略微提速，避免"太慢、不连贯、不像正常人"
                     if mode == "story":
                         tts_config["ds_rate"] = (char_config.get("ds_rate") or 1.0) * 0.95
                     elif mode == "hold":
@@ -1930,20 +3512,37 @@ def chat(request: ChatRequest, http_request: Request):
                 elif mode == "story":
                     tts_config["ds_rate"] = (char_config.get("ds_rate") or 1.0) * 0.85
                     tts_config["rate"] = _edge_slow(char_config.get("rate"), -10)
-                run_tts_in_thread(clean_text_for_tts, full_path, tts_config, request.voice_variant,
-                                  voice_override=voice_override or None)
-                if os.path.exists(full_path):
+                outcome = {"engine": "edge", "ok": False, "paid": False, "attempted_paid": False}
+                if clean_text_for_tts:
+                    outcome = run_tts_in_thread(
+                        clean_text_for_tts, full_path, tts_config, request.voice_variant,
+                        voice_override=voice_override or None,
+                        allow_paid=decision["allow_paid"])
+                if outcome.get("paid") and outcome.get("ok"):
+                    _add_tts_used(cid, decision["period"], len(clean_text_for_tts))
+                    voice_info = voice_account_view(
+                        cid, premium, reason="ok", engine="cosyvoice", tz=tz)
+                elif outcome.get("attempted_paid") and not outcome.get("paid"):
+                    voice_info = voice_account_view(
+                        cid, premium, reason="fallback_error", engine="edge", tz=tz)
+                else:
+                    voice_info = voice_account_view(
+                        cid, premium, reason=decision["reason"], engine="edge", tz=tz)
+                if outcome.get("ok") and os.path.exists(full_path):
                     audio_url = f"/api/audio/{audio_filename}"
             except Exception as tts_err:
                 print(f"[chat] TTS 生成失败（不影响回复）: {tts_err}", flush=True)
+                voice_info = voice_account_view(
+                    cid, premium, reason="fallback_error", engine="edge", tz=tz)
 
-        # 异步抽取长期记忆，不阻塞响应
-        try:
-            threading.Thread(target=extract_memories_async,
-                             args=(request.user_message, cid),
-                             daemon=True).start()
-        except Exception:
-            pass
+        # 危机内容不进入自动记忆。其余抽取仍不阻塞响应。
+        if not crisis["detected"]:
+            try:
+                threading.Thread(target=extract_memories_async,
+                                 args=(request.user_message, cid),
+                                 daemon=True).start()
+            except Exception:
+                pass
 
         return {
             "status": "success",
@@ -1952,8 +3551,19 @@ def chat(request: ChatRequest, http_request: Request):
             "audio_url": audio_url,
             "affection": new_affection,
             "db_persisted": bool(db),
-            "is_pro": is_pro(cid),
+            "is_pro": premium,
             "mode": mode,
+            "voice": voice_info,
+            "goal_proposals": proposals,
+            "crisis": build_crisis_payload(crisis, _contact_view(user), locale),
+            "compliance": {
+                "adult_confirmed": _as_bool_or_none(user.adult_confirmed),
+                "needs_adult_confirm": user.adult_confirmed is None,
+                "is_guest": bool(user.is_guest),
+                "locale": locale,
+                "ai_disclosure": AI_DISCLOSURE,
+            },
+            "disclaimer": disclaimer_for_locale(locale),
         }
     except Exception as e:
         if db:
@@ -1974,8 +3584,10 @@ def api_asr(request: AsrRequest):
 
 @app.post("/api/voice-clone")
 def api_voice_clone(request: CloneRequest, http_request: Request):
-    """声音复刻：10-20 秒清晰人声样本 → 自定义音色（约 10-20 秒完成，创建免费）"""
+    """声音复刻仅 Pro。免费和试用不会向百炼创建音色。"""
     user = require_user(http_request)
+    if not _premium_user(user):
+        return _pro_required("声音复刻和 CosyVoice")
     cid = user.client_id
     key = ds_tts_key()
     if not key:
@@ -1985,8 +3597,11 @@ def api_voice_clone(request: CloneRequest, http_request: Request):
     if len(request.audio) > 14_000_000:
         raise HTTPException(status_code=413, detail="录音太大，请控制在 30 秒内")
     workspace = (os.getenv("DASHSCOPE_WORKSPACE_ID") or "").strip()
-    base = (f"https://{workspace}.cn-beijing.maas.aliyuncs.com/api/v1" if workspace
-            else "https://dashscope.aliyuncs.com/api/v1")
+    custom_base = (os.getenv("DASHSCOPE_HTTP_BASE") or "").strip()
+    if workspace and not custom_base:
+        base = f"https://{workspace}.cn-beijing.maas.aliyuncs.com/api/v1"
+    else:
+        base = dashscope_http_base() + "/api/v1"
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
     prefix = re.sub(r'[^a-zA-Z0-9]', '', cid)[:10] or "voice"
     try:
@@ -2054,36 +3669,63 @@ def list_characters():
     ]}
 
 
+def _preview_user(request: Request):
+    """没带登录头就当免费用户。带了无效 token 则 401，避免把 Pro 误降级。"""
+    if not (request.headers.get("Authorization") or "").startswith("Bearer "):
+        return None
+    return require_user(request)
+
+
 @app.get("/api/voice-preview/{char_id}")
-def voice_preview(char_id: str, variant: str = "main", client_id: str = ""):
-    """按角色音色合成一句试听语音（同步生成，约 2-4 秒）"""
+def voice_preview(char_id: str, request: Request, variant: str = "main", client_id: str = ""):
+    """试听。未登录、免费、试用只用 Edge。Pro 在额度内才用 CosyVoice。"""
     config = CHARACTERS.get(char_id)
     if not config:
         return {"status": "error", "message": "角色不存在"}
-    # 缓存键绑定当前 API key 指纹：换 key / 修好 key 后自动重新合成，
-    # 避免「百炼失败回退 Edge 的旧音频」被当成百炼结果长期缓存。
-    key_fp = hashlib.md5((ds_tts_key() + "|" + sf_tts_key() + "|v2-clone-rate").encode()).hexdigest()[:8]
+    user = _preview_user(request)
+    premium = _premium_user(user) if user else False
+    owner_id = user.client_id if user else ""
+    key_fp = hashlib.md5((ds_tts_key() + "|" + sf_tts_key() + "|v4-voice-plan").encode()).hexdigest()[:8]
     voice_override = None
     if variant == "clone":
-        voice_override = get_cloned_voice(client_id)
+        if not premium:
+            return _pro_required("复刻音色试听")
+        voice_override = get_cloned_voice(owner_id)
         if not voice_override:
             return {"status": "error", "message": "还没有你的复刻音色，先去录一段"}
         vtag = "clone"
     else:
         vtag = variant if variant in ("main", "alt") else "main"
-    filename = f"preview_{char_id}_{vtag}_{key_fp}.mp3"
+    text = config["preview"]
+    decision = decide_tts(owner_id or "anonymous", text, premium and bool(owner_id))
+    engine_tag = "paid" if decision["allow_paid"] else "edge"
+    filename = f"preview_{char_id}_{vtag}_{engine_tag}_{key_fp}.mp3"
     full_path = os.path.join(AUDIO_DIR, filename)
+    edge_path = os.path.join(AUDIO_DIR, f"preview_{char_id}_{vtag}_edge_{key_fp}.mp3")
     try:
-        if not os.path.isfile(full_path):
-            preview_config = config
-            if voice_override:
-                # 复刻音色天然偏慢，试听时与聊天保持一致：常态略微提速
-                preview_config = dict(config)
-                preview_config["ds_rate"] = 1.05
-            run_tts_in_thread(config["preview"], full_path, preview_config, vtag,
-                              voice_override=voice_override)
-        if os.path.isfile(full_path):
-            return FileResponse(full_path, media_type="audio/mpeg")
+        if decision["allow_paid"] and os.path.isfile(full_path):
+            return FileResponse(full_path, media_type="audio/mpeg", headers={
+                "X-Voice-Engine": "cosyvoice", "X-Voice-Reason": "ok"})
+        if not decision["allow_paid"] and os.path.isfile(edge_path):
+            return FileResponse(edge_path, media_type="audio/mpeg", headers={
+                "X-Voice-Engine": "edge", "X-Voice-Reason": decision["reason"]})
+        preview_config = dict(config)
+        if voice_override:
+            preview_config["ds_rate"] = 1.05
+        outcome = run_tts_in_thread(
+            text, full_path, preview_config, vtag,
+            voice_override=voice_override, allow_paid=decision["allow_paid"])
+        if outcome.get("paid") and outcome.get("ok"):
+            _add_tts_used(owner_id, decision["period"], len(text))
+            return FileResponse(full_path, media_type="audio/mpeg", headers={
+                "X-Voice-Engine": "cosyvoice", "X-Voice-Reason": "ok"})
+        if outcome.get("ok"):
+            if full_path != edge_path and os.path.isfile(full_path):
+                os.replace(full_path, edge_path)
+            reason = "fallback_error" if outcome.get("attempted_paid") else decision["reason"]
+            if os.path.isfile(edge_path):
+                return FileResponse(edge_path, media_type="audio/mpeg", headers={
+                    "X-Voice-Engine": "edge", "X-Voice-Reason": reason})
     except Exception as e:
         print(f"[voice-preview] 生成失败: {e}", flush=True)
     return {"status": "error", "message": "试听生成失败"}
@@ -2098,15 +3740,30 @@ class AuditionRequest(BaseModel):
 
 
 @app.post("/api/tts-audition")
-def tts_audition(req: AuditionRequest):
-    """按任意百炼音色合成试听片段，用于音色选型（参数组合做缓存键）"""
+def tts_audition(req: AuditionRequest, request: Request):
+    """百炼音色选型。免费和试用直接拒绝，避免消耗 CosyVoice。"""
+    user = require_user(request)
+    if not _premium_user(user):
+        return _pro_required("CosyVoice 试听")
     if not ds_tts_key():
         return {"status": "error", "message": "DASHSCOPE_API_KEY 未配置"}
     text = (req.text or "").strip() or "这件事你心里早就有答案了，只是缺人替你把最后一层窗户纸捅破。说吧，我听着。"
+    decision = decide_tts(user.client_id, text, True)
+    if not decision["allow_paid"]:
+        return {
+            "status": "error",
+            "code": "QUOTA_EXHAUSTED" if decision["reason"] == "quota_exhausted" else "TTS_UNAVAILABLE",
+            "message": "本月 CosyVoice 额度不够这条试听，没有调用付费语音。",
+            "voice": voice_account_view(user.client_id, True, reason=decision["reason"], engine="edge"),
+        }
     tag = hashlib.md5(f"{req.voice}|{req.model}|{req.rate}|{req.pitch}|{text}".encode()).hexdigest()[:12]
     full_path = os.path.join(AUDIO_DIR, f"audition_{tag}.mp3")
     if not os.path.isfile(full_path):
         ok = _ds_tts(text, full_path, req.voice, req.model, req.rate, req.pitch)
         if not ok:
-            return {"status": "error", "message": f"音色 {req.voice}（{req.model}）合成失败，可能该音色不支持此模型"}
-    return FileResponse(full_path, media_type="audio/mpeg")
+            return {"status": "error", "code": "TTS_FAILED",
+                    "message": f"音色 {req.voice}（{req.model}）合成失败，可能该音色不支持此模型",
+                    "voice": voice_account_view(user.client_id, True, reason="fallback_error", engine="edge")}
+        _add_tts_used(user.client_id, decision["period"], len(text))
+    return FileResponse(full_path, media_type="audio/mpeg", headers={
+        "X-Voice-Engine": "cosyvoice", "X-Voice-Reason": "ok"})
