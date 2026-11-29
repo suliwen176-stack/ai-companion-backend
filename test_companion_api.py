@@ -473,8 +473,35 @@ class CompanionApiTests(unittest.TestCase):
                 "client_id": "u-price"})
             self.assertEqual(mismatched.json()["code"], "PRICE_MISMATCH")
             self.assertFalse(SessionAPI.called)
+            self.assertIn("每月循环", mismatched.json()["message"])
             self.assertIn("3990", mismatched.json()["message"])
-            PriceAPI.value = {"currency": "cny", "unit_amount": 3990}
+            PriceAPI.value = {
+                "currency": "cny", "unit_amount": 3990, "type": "recurring",
+                "recurring": {"interval": "year", "interval_count": 1},
+            }
+            yearly = self.client.post("/api/stripe/create-checkout-session", json={
+                "client_id": "u-price"})
+            self.assertEqual(yearly.json()["code"], "PRICE_MISMATCH")
+            self.assertFalse(SessionAPI.called)
+            PriceAPI.value = {
+                "currency": "cny", "unit_amount": 3990, "type": "one_time", "recurring": None,
+            }
+            once = self.client.post("/api/stripe/create-checkout-session", json={
+                "client_id": "u-price"})
+            self.assertEqual(once.json()["code"], "PRICE_MISMATCH")
+            self.assertFalse(SessionAPI.called)
+
+            class Recurring:
+                interval = "month"
+                interval_count = 1
+
+            class MonthlyPrice:
+                currency = "cny"
+                unit_amount = 3990
+                type = "recurring"
+                recurring = Recurring()
+
+            PriceAPI.value = MonthlyPrice()
             matched = self.client.post("/api/stripe/create-checkout-session", json={
                 "client_id": "u-price"})
         self.assertEqual(matched.json()["status"], "success")

@@ -569,13 +569,43 @@ def shanghai_period(moment=None) -> str:
     return f"{local.year:04d}-{local.month:02d}"
 
 
-def stripe_price_matches_cny(currency, unit_amount) -> bool:
-    """是否为每月 ¥39.90 的人民币价格。CNY 两位小数，unit_amount 为 3990。"""
+def _price_field(obj, name):
+    """Stripe 可能返回 dict，也可能返回带属性的对象。"""
+    if obj is None:
+        return None
+    if isinstance(obj, dict):
+        return obj.get(name)
+    return getattr(obj, name, None)
+
+
+def stripe_price_matches_cny(price) -> bool:
+    """必须是每月循环的人民币 39.90（unit_amount 3990）。
+
+    年付、一次性、或 interval_count 不是 1 的价格都不通过。
+    interval_count 省略时按 1 次计。
+    """
     try:
-        amount = int(unit_amount)
+        amount = int(_price_field(price, "unit_amount"))
     except (TypeError, ValueError):
         return False
-    return str(currency or "").strip().lower() == "cny" and amount == STRIPE_CNY_UNIT_AMOUNT
+    currency = str(_price_field(price, "currency") or "").strip().lower()
+    if currency != "cny" or amount != STRIPE_CNY_UNIT_AMOUNT:
+        return False
+    price_type = _price_field(price, "type")
+    if price_type is not None and str(price_type).strip().lower() != "recurring":
+        return False
+    recurring = _price_field(price, "recurring")
+    if recurring is None:
+        return False
+    if str(_price_field(recurring, "interval") or "").strip().lower() != "month":
+        return False
+    interval_count = _price_field(recurring, "interval_count")
+    if interval_count is None or interval_count == "":
+        return True
+    try:
+        return int(interval_count) == 1
+    except (TypeError, ValueError):
+        return False
 
 
 def price_public_fields() -> dict:

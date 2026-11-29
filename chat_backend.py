@@ -3089,16 +3089,15 @@ def create_checkout_session(req: CheckoutRequest):
     try:
         # 密钥存在时先核对价格。不一致就拒绝，避免界面写 ¥39.9 却按旧价格扣款。
         price = stripe.Price.retrieve(STRIPE_PRICE_ID)
-        currency = price.get("currency") if isinstance(price, dict) else getattr(price, "currency", None)
-        unit_amount = price.get("unit_amount") if isinstance(price, dict) else getattr(price, "unit_amount", None)
-        if not stripe_price_matches_cny(currency, unit_amount):
+        if not stripe_price_matches_cny(price):
             return {
                 "status": "error",
                 "code": "PRICE_MISMATCH",
                 "message": (
-                    f"界面价格是 {PRO_PRICE_LABEL}。请在 Stripe 新建每月循环价格："
-                    f"currency=cny，unit_amount={STRIPE_CNY_UNIT_AMOUNT}（39.90 元），"
-                    "然后把这个 price_... 填进 STRIPE_PRICE_ID。当前价格不一致，已拒绝结账。"
+                    f"界面价格是 {PRO_PRICE_LABEL}。STRIPE_PRICE_ID 必须是每月循环的 "
+                    f"CNY 39.90 价格：type=recurring，interval=month，interval_count 为 1 或省略，"
+                    f"currency=cny，unit_amount={STRIPE_CNY_UNIT_AMOUNT}。"
+                    "年付或一次性价格不能用。请新建后更换 STRIPE_PRICE_ID。当前价格不一致，已拒绝结账。"
                 ),
                 **price_public_fields(),
             }

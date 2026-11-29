@@ -138,11 +138,42 @@ class SurfaceTests(unittest.TestCase):
 
     def test_display_price_and_stripe_unit(self):
         self.assertEqual(PRO_PRICE_LABEL, "¥39.9/月")
-        self.assertTrue(stripe_price_matches_cny("cny", 3990))
-        self.assertTrue(stripe_price_matches_cny("CNY", "3990"))
-        self.assertFalse(stripe_price_matches_cny("usd", 799))
-        self.assertFalse(stripe_price_matches_cny("cny", 40))
-        self.assertFalse(stripe_price_matches_cny("cny", 39900))
+        monthly = {
+            "currency": "cny", "unit_amount": 3990, "type": "recurring",
+            "recurring": {"interval": "month", "interval_count": 1},
+        }
+        self.assertTrue(stripe_price_matches_cny(monthly))
+        omitted_count = {
+            "currency": "CNY", "unit_amount": "3990", "type": "recurring",
+            "recurring": {"interval": "month"},
+        }
+        self.assertTrue(stripe_price_matches_cny(omitted_count))
+
+        class Recurring:
+            interval = "month"
+            interval_count = 1
+
+        class Price:
+            currency = "cny"
+            unit_amount = 3990
+            type = "recurring"
+            recurring = Recurring()
+
+        self.assertTrue(stripe_price_matches_cny(Price()))
+        self.assertFalse(stripe_price_matches_cny(
+            {"currency": "usd", "unit_amount": 799, "type": "recurring",
+             "recurring": {"interval": "month", "interval_count": 1}}))
+        self.assertFalse(stripe_price_matches_cny(
+            {"currency": "cny", "unit_amount": 40, "type": "recurring",
+             "recurring": {"interval": "month", "interval_count": 1}}))
+        self.assertFalse(stripe_price_matches_cny(
+            {"currency": "cny", "unit_amount": 3990, "type": "recurring",
+             "recurring": {"interval": "year", "interval_count": 1}}))
+        self.assertFalse(stripe_price_matches_cny(
+            {"currency": "cny", "unit_amount": 3990, "type": "one_time", "recurring": None}))
+        self.assertFalse(stripe_price_matches_cny(
+            {"currency": "cny", "unit_amount": 3990, "type": "recurring",
+             "recurring": {"interval": "month", "interval_count": 12}}))
 
     def test_empty_secret_never_passes(self):
         self.assertFalse(ops_secret_ok("", "expected"))
