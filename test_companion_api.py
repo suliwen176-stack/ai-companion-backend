@@ -1,4 +1,5 @@
 """目标、记忆、导出、危机和诊断接口。使用临时 SQLite，不调用付费 API。"""
+import datetime
 import json
 import os
 import re
@@ -704,6 +705,292 @@ class CompanionApiTests(unittest.TestCase):
         names_zh = [opt["name"] for person in voices_zh["characters"]
                     for opt in person.get("voice_options") or []]
         self.assertIn("治愈", names_zh)
+
+    def test_locale_query_overrides_account_and_errors_follow_it(self):
+        han = re.compile(r"[\u4e00-\u9fff]")
+        self.assertEqual(self.client.get("/api/memories").json()["detail"], "请先登录")
+        self.assertEqual(
+            self.client.get("/api/memories", headers={"Accept-Language": "en"}).json()["detail"],
+            "Please log in.")
+        self.assertEqual(self.client.get("/api/transition?locale=en").json()["detail"], "Please log in.")
+        self.assertEqual(
+            self.client.get("/api/transition?locale=zh-CN", headers={"Accept-Language": "en"}).json()["detail"],
+            "请先登录")
+        expired = self.client.get("/api/memories", headers={
+            "Authorization": "Bearer not-a-real-token", "Accept-Language": "en"})
+        self.assertIn("expired", expired.json()["detail"].lower())
+        self.assertIn("登录已过期", self.client.get(
+            "/api/memories", headers={"Authorization": "Bearer not-a-real-token"}).json()["detail"])
+
+        registered = self._register(confirm_adult=True)
+        token = registered.json()["token"]
+        headers = self._auth(token)
+        self.client.patch("/api/auth/profile", headers=headers, json={"locale": "zh-CN"})
+        stayed = self.client.get(
+            "/api/memories", headers={**headers, "Accept-Language": "en"}).json()
+        self.assertIn("免费版", stayed["plan_note"])
+        switched = self.client.get("/api/memories?locale=en", headers=headers).json()
+        self.assertIn("free plan", switched["plan_note"].lower())
+        self.assertIsNone(han.search(switched["plan_note"]))
+        self.assertIn("免费版", self.client.get("/api/transition", headers=headers).json()["plan_note"])
+        self.assertIsNone(han.search(
+            self.client.get("/api/transition?locale=en", headers=headers).json()["plan_note"]))
+
+        self.assertEqual(
+            self.client.post("/api/memories?locale=en", headers=headers, json={"content": "  "}).json()["message"],
+            "Memory text cannot be empty.")
+        self.assertEqual(
+            self.client.post("/api/memories", headers=headers, json={"content": ""}).json()["message"],
+            "记忆内容不能为空")
+        long_memory = self.client.post("/api/memories?locale=en", headers=headers, json={"content": "a" * 121})
+        self.assertIsNone(han.search(long_memory.json()["message"]))
+        self.assertIn("120", long_memory.json()["message"])
+        blocked = self.client.post("/api/memories?locale=en", headers=headers, json={"content": "密码是abcd"})
+        self.assertEqual(blocked.json()["code"], "SENSITIVE_BLOCKED")
+        self.assertIsNone(han.search(blocked.json()["message"]))
+        self.assertIn("敏感", self.client.post(
+            "/api/memories", headers=headers, json={"content": "密码是abcd"}).json()["message"])
+        kept = self.client.post("/api/memories", headers=headers, json={"content": "Keep this note as written"})
+        self.assertEqual(kept.json()["memory"]["content"], "Keep this note as written")
+        memory_id = kept.json()["memory"]["id"]
+        self.assertEqual(
+            self.client.post("/api/memories?locale=en", headers=headers,
+                             json={"content": "Keep this note as written"}).json()["message"],
+            "This memory is already saved.")
+        self.assertEqual(
+            self.client.patch(f"/api/memories/{memory_id}", headers=headers,
+                              json={"content": ""}).json()["message"],
+            "记忆内容不能为空")
+        self.assertEqual(
+            self.client.patch("/api/memories/99999999?locale=en", headers=headers,
+                              json={"content": "missing"}).json()["message"],
+            "Memory not found.")
+        self.assertEqual(
+            self.client.delete("/api/memories/99999999", headers=headers).json()["message"],
+            "记忆不存在")
+
+        real_session = chat_backend.SessionLocal
+
+        class BoomSession:
+            def __init__(self):
+                self._db = real_session()
+
+            def __getattr__(self, name):
+                return getattr(self._db, name)
+
+            def commit(self):
+                raise RuntimeError("disk full secret")
+
+        with patch.object(chat_backend, "SessionLocal", lambda: BoomSession()):
+            failed_save = self.client.post("/api/memories?locale=en", headers=headers, json={
+                "content": "this one should not stick"})
+            failed_update = self.client.patch(
+                f"/api/memories/{memory_id}?locale=en", headers=headers, json={"content": "changed"})
+            failed_update_zh = self.client.patch(
+                f"/api/memories/{memory_id}", headers=headers, json={"content": "changed again"})
+            failed_delete = self.client.delete(f"/api/memories/{memory_id}?locale=en", headers=headers)
+            failed_delete_zh = self.client.delete(f"/api/memories/{memory_id}", headers=headers)
+            failed_goal = self.client.post("/api/goals?locale=en", headers=headers, json={"title": "New goal"})
+            failed_direction = self.client.put("/api/transition?locale=en", headers=headers, json={
+                "from_role": "Ops"})
+        self.assertEqual(failed_save.json()["message"], "Could not save the memory.")
+        self.assertNotIn("disk", failed_save.json()["message"])
+        self.assertEqual(failed_update.json()["message"], "Could not update the memory.")
+        self.assertEqual(failed_update_zh.json()["message"], "修改失败")
+        self.assertEqual(failed_delete.json()["message"], "Could not delete the memory.")
+        self.assertEqual(failed_delete_zh.json()["message"], "删除失败")
+        self.assertEqual(failed_goal.json()["message"], "Could not save the goal.")
+        self.assertEqual(failed_direction.json()["message"], "Could not save the direction.")
+
+        listed = self.client.get("/api/memories", headers=headers).json()
+        self.assertTrue(any(item["content"] == "Keep this note as written" for item in listed["memories"]))
+
+        self.assertEqual(
+            self.client.post("/api/goals?locale=en", headers=headers, json={"title": "  "}).json()["message"],
+            "The goal title cannot be empty.")
+        self.assertEqual(
+            self.client.post("/api/goals", headers=headers, json={"title": ""}).json()["message"],
+            "目标标题不能为空")
+        created = self.client.post("/api/goals", headers=headers, json={"title": "作品集草稿"})
+        goal_id = created.json()["goal"]["id"]
+        self.assertEqual(created.json()["goal"]["title"], "作品集草稿")
+        bad_status = self.client.patch(f"/api/goals/{goal_id}?locale=en", headers=headers, json={
+            "status": "later"})
+        self.assertIsNone(han.search(bad_status.json()["message"]))
+        self.assertIn("active", bad_status.json()["message"])
+        self.assertIn("状态", self.client.patch(
+            f"/api/goals/{goal_id}", headers=headers, json={"status": "later"}).json()["message"])
+        self.assertEqual(
+            self.client.patch("/api/goals/99999999?locale=en", headers=headers, json={
+                "title": "Missing"}).json()["message"],
+            "Goal not found.")
+        self.assertEqual(
+            self.client.post(f"/api/goals/{goal_id}/checkins?locale=en", headers=headers, json={}).json()["message"],
+            "Write a progress note, or set a new progress value.")
+        self.assertIn("进展", self.client.post(
+            f"/api/goals/{goal_id}/checkins", headers=headers, json={}).json()["message"])
+        self.assertEqual(
+            self.client.post("/api/goals/apply?locale=en", headers=headers, json={
+                "action": "create"}).json()["message"],
+            "This suggestion is incomplete, so it was not saved.")
+        self.assertIn("不完整", self.client.post(
+            "/api/goals/apply", headers=headers, json={"action": "create"}).json()["message"])
+        self.assertEqual(
+            self.client.post("/api/goals/apply?locale=en", headers=headers, json={
+                "action": "note", "goal_id": 99999999, "note": "still here"}).json()["message"],
+            "Goal not found, so the suggestion was not saved.")
+        with patch.object(chat_backend, "SessionLocal", lambda: BoomSession()):
+            failed_checkin = self.client.post(
+                f"/api/goals/{goal_id}/checkins?locale=en", headers=headers, json={"note": "wrote this"})
+            failed_apply = self.client.post("/api/goals/apply?locale=en", headers=headers, json={
+                "action": "create", "title": "Another goal"})
+            failed_goal_update = self.client.patch(
+                f"/api/goals/{goal_id}?locale=en", headers=headers, json={"detail": "more"})
+            failed_goal_delete = self.client.delete(f"/api/goals/99999998?locale=en", headers=headers)
+        self.assertEqual(failed_checkin.json()["message"], "Could not save the check-in.")
+        self.assertEqual(failed_apply.json()["message"], "The suggestion was not saved.")
+        self.assertEqual(failed_goal_update.json()["message"], "Could not update the goal.")
+        self.assertEqual(failed_goal_delete.json()["message"], "Goal not found.")
+
+        lookback = self.client.get("/api/transition/lookback?days=30&locale=en", headers=headers).json()
+        self.assertIn("作品集草稿", lookback["narrative"])
+        self.assertIn("These are the records", lookback["narrative"])
+        goal_line = next(item["text"] for item in lookback["timeline"] if item["kind"] == "goal")
+        self.assertTrue(goal_line.startswith("Wrote the goal"))
+        self.assertIn("作品集草稿", goal_line)
+
+        viewer = type("UserView", (), {"locale": "", "client_id": "x", "id": 1, "is_guest": 0})()
+        with patch.object(chat_backend, "require_user", return_value=viewer), \
+                patch.object(chat_backend, "DB_READY", False):
+            look_down = self.client.get("/api/transition/lookback?locale=en", headers=headers)
+            look_down_zh = self.client.get("/api/transition/lookback", headers=headers)
+            memories_down = self.client.get("/api/memories?locale=en", headers=headers)
+        self.assertEqual(look_down.json()["message"], "Database is not ready.")
+        self.assertEqual(look_down_zh.json()["message"], "数据库未就绪")
+        self.assertEqual(memories_down.json()["message"], "Database is not ready.")
+
+        self.assertEqual(
+            self.client.post("/api/account/delete?locale=en", headers=headers, json={}).json()["message"],
+            "Send confirm=true. You can export before deleting.")
+        self.assertIn("confirm=true", self.client.post(
+            "/api/account/delete", headers=headers, json={}).json()["message"])
+        self.assertIn("请传", self.client.post(
+            "/api/account/delete", headers=headers, json={}).json()["message"])
+        wrong = self.client.post("/api/account/delete?locale=en", headers=headers, json={
+            "confirm": True, "password": "not-the-password"})
+        self.assertEqual(wrong.json()["code"], "PASSWORD_REQUIRED")
+        self.assertIsNone(han.search(wrong.json()["message"]))
+        self.assertIn("密码", self.client.delete(
+            "/api/account/data", headers=headers, params={"confirm": True, "password": "nope"}).json()["message"])
+        deleter = type("UserView", (), {
+            "locale": "",
+            "is_guest": 0,
+            "password_hash": chat_backend.hash_password("password123"),
+            "client_id": "x",
+            "id": 1,
+        })()
+        with patch.object(chat_backend, "require_user", return_value=deleter), \
+                patch.object(chat_backend, "DB_READY", False):
+            delete_down = self.client.post("/api/account/delete?locale=en", headers=headers, json={
+                "confirm": True, "password": "password123"})
+            delete_down_zh = self.client.delete(
+                "/api/account", headers=headers, params={"confirm": True, "password": "password123"})
+        self.assertEqual(delete_down.json()["message"], "Database is not ready.")
+        self.assertEqual(delete_down_zh.json()["message"], "数据库未就绪")
+
+        gone_user = self._register(confirm_adult=True)
+        gone_token = gone_user.json()["token"]
+        gone_id = gone_user.json()["client_id"]
+        db = chat_backend.SessionLocal()
+        try:
+            row = db.query(chat_backend.User).filter_by(client_id=gone_id).first()
+            db.delete(row)
+            db.commit()
+        finally:
+            db.close()
+        self.assertIn("does not exist", self.client.get(
+            "/api/memories?locale=en", headers=self._auth(gone_token)).json()["detail"].lower())
+        self.assertIn("账号不存在", self.client.get(
+            "/api/memories", headers=self._auth(gone_token)).json()["detail"])
+
+        guest = self.client.post("/api/auth/guest", json={"confirm_adult": True}).json()
+        guest_db = chat_backend.SessionLocal()
+        try:
+            guest_row = guest_db.query(chat_backend.User).filter_by(client_id=guest["client_id"]).first()
+            guest_row.guest_expires_at = datetime.datetime.utcnow() - datetime.timedelta(hours=2)
+            guest_db.commit()
+        finally:
+            guest_db.close()
+        with patch.object(chat_backend, "_purge_expired_guests", lambda db: None):
+            ended = self.client.get("/api/memories?locale=en", headers=self._auth(guest["token"]))
+            ended_zh = self.client.get("/api/memories", headers=self._auth(guest["token"]))
+        self.assertIn("demo has ended", ended.json()["detail"].lower())
+        self.assertIn("试用已结束", ended_zh.json()["detail"])
+
+        original_limit = chat_backend.GUEST_MESSAGE_LIMIT
+        chat_backend.GUEST_MESSAGE_LIMIT = 0
+        try:
+            fresh = self.client.post("/api/auth/guest", json={"confirm_adult": True}).json()
+            limited = self.client.post("/api/chat", headers=self._auth(fresh["token"]), json={
+                "user_message": "hello", "locale": "en", "voice_enabled": False})
+            limited_zh = self.client.post("/api/chat", headers=self._auth(fresh["token"]), json={
+                "user_message": "你好", "voice_enabled": False})
+        finally:
+            chat_backend.GUEST_MESSAGE_LIMIT = original_limit
+        self.assertEqual(limited.json()["code"], "GUEST_LIMIT")
+        self.assertIsNone(han.search(limited.json()["message"]))
+        self.assertIsNone(han.search(limited.json()["disclaimer"]))
+        self.assertIn("试用", limited_zh.json()["message"])
+
+        original_image = chat_backend.MAX_IMAGE_B64
+        chat_backend.MAX_IMAGE_B64 = 8
+        try:
+            too_big = self.client.post("/api/chat", headers=headers, json={
+                "user_message": "see", "locale": "en", "voice_enabled": False,
+                "image_data": "data:image/png;base64,abcdefghij"})
+            too_big_zh = self.client.post("/api/chat", headers=headers, json={
+                "user_message": "看图", "voice_enabled": False,
+                "image_data": "data:image/png;base64,abcdefghij"})
+        finally:
+            chat_backend.MAX_IMAGE_B64 = original_image
+        self.assertEqual(too_big.status_code, 413)
+        self.assertIsNone(han.search(too_big.json()["detail"]))
+        self.assertIn("图片", too_big_zh.json()["detail"])
+
+        self.assertEqual(
+            self.client.get("/api/voice-preview/missing-character?locale=en").json()["message"],
+            "Character not found.")
+        self.assertEqual(
+            self.client.get("/api/voice-preview/missing-character").json()["message"], "角色不存在")
+        real_isfile = os.path.isfile
+
+        def hide_preview(path):
+            if "preview_" in os.path.basename(str(path)):
+                return False
+            return real_isfile(path)
+
+        with patch("os.path.isfile", side_effect=hide_preview), \
+                patch.object(chat_backend, "run_tts_in_thread", side_effect=RuntimeError("no network")):
+            preview = self.client.get("/api/voice-preview/girl?locale=en")
+            preview_zh = self.client.get("/api/voice-preview/girl")
+        self.assertEqual(preview.json()["message"], "Could not generate the preview.")
+        self.assertEqual(preview_zh.json()["message"], "试听生成失败")
+        self.assertNotIn("network", preview.json()["message"])
+
+        with patch.object(chat_backend, "stripe_ready", return_value=False):
+            stripe_en = self.client.post("/api/stripe/create-checkout-session", json={
+                "client_id": "ui-only", "locale": "en"})
+            stripe_zh = self.client.post("/api/stripe/create-checkout-session", json={
+                "client_id": "ui-only"})
+            stripe_header = self.client.post(
+                "/api/stripe/create-checkout-session",
+                json={"client_id": "ui-only"},
+                headers={"Accept-Language": "en"})
+        self.assertEqual(stripe_en.json()["code"], "STRIPE_NOT_CONFIGURED")
+        self.assertIsNone(han.search(stripe_en.json()["message"]))
+        self.assertIn("not configured", stripe_en.json()["message"].lower())
+        self.assertIn("尚未配置", stripe_zh.json()["message"])
+        self.assertIsNone(han.search(stripe_header.json()["message"]))
 
     def test_dashscope_base_stays_beijing_until_configured(self):
         previous = os.environ.pop("DASHSCOPE_HTTP_BASE", None)

@@ -502,18 +502,26 @@ def require_user(request: Request):
     """
     auth = request.headers.get("Authorization", "")
     if not auth.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="请先登录")
+        raise HTTPException(status_code=401, detail=_copy(
+            _viewer_locale(request) == "en", "请先登录", "Please log in."))
     uid = parse_token(auth[7:].strip())
     if not uid or not (DB_READY and SessionLocal):
-        raise HTTPException(status_code=401, detail="登录已过期，请重新登录")
+        raise HTTPException(status_code=401, detail=_copy(
+            _viewer_locale(request) == "en",
+            "登录已过期，请重新登录", "Your login has expired. Please log in again."))
     db = SessionLocal()
     try:
         _purge_expired_guests(db)
         user = db.query(User).filter(User.id == uid).first()
         if not user:
-            raise HTTPException(status_code=401, detail="账号不存在或试用已结束")
+            raise HTTPException(status_code=401, detail=_copy(
+                _viewer_locale(request) == "en",
+                "账号不存在或试用已结束",
+                "This account does not exist, or the demo has ended."))
         if user.is_guest and user.guest_expires_at and user.guest_expires_at < datetime.datetime.utcnow():
-            raise HTTPException(status_code=401, detail="试用已结束，请注册账号")
+            raise HTTPException(status_code=401, detail=_copy(
+                _viewer_locale(request, user) == "en",
+                "试用已结束，请注册账号", "The demo has ended. Please register."))
         # 在会话里把字段读出来
         snapshot = {
             "id": user.id,
@@ -655,12 +663,18 @@ def _auth_locale(req) -> str:
 
 
 def _viewer_locale(request: Request = None, user=None, explicit: str = "") -> str:
-    """请求语言优先，其次账号，再次 Accept-Language。"""
+    """请求语言优先，其次账号，再次 Accept-Language。都没有则 zh-CN。"""
     account = (getattr(user, "locale", "") or "") if user is not None else ""
     header = ""
     if request is not None:
         header = request.headers.get("accept-language", "") or ""
+        if not explicit:
+            explicit = request.query_params.get("locale", "") or ""
     return resolve_locale(explicit or "", header, account)
+
+
+def _copy(english: bool, zh: str, en: str) -> str:
+    return en if english else zh
 
 
 def _identity_error(phone: str, email: str, english: bool) -> str:
@@ -1324,6 +1338,7 @@ class MemoryUpdate(BaseModel):
 
 class CheckoutRequest(BaseModel):
     client_id: str
+    locale: Optional[str] = None
 
 
 def _clean_key(raw: str) -> str:
@@ -2240,11 +2255,11 @@ def _memory_plan(client_id: str, total: int, english: bool = False) -> dict:
 
 
 @app.get("/api/memories")
-def list_memories(request: Request):
+def list_memories(request: Request, locale: str = ""):
     user = require_user(request)
-    english = _viewer_locale(request, user) == "en"
+    english = _viewer_locale(request, user, locale) == "en"
     if not DB_READY:
-        body = {"status": "error", "message": "数据库未就绪", "memories": [],
+        body = {"status": "error", "message": _copy(english, "数据库未就绪", "Database is not ready."), "memories": [],
                 "groups": {}, "labels": CATEGORY_LABELS, "total": 0}
         body.update(_memory_plan(user.client_id, 0, english))
         return body
@@ -2256,21 +2271,26 @@ def list_memories(request: Request):
 
 
 @app.post("/api/memories")
-def add_memory(req: MemoryCreate, request: Request):
+def add_memory(req: MemoryCreate, request: Request, locale: str = ""):
     user = require_user(request)
-    english = _viewer_locale(request, user) == "en"
+    english = _viewer_locale(request, user, locale) == "en"
     if not DB_READY or not SessionLocal:
-        return {"status": "error", "message": "数据库未就绪，无法保存记忆"}
+        return {"status": "error", "message": _copy(
+            english, "数据库未就绪，无法保存记忆", "Database is not ready, so the memory was not saved.")}
     content = (req.content or "").strip()
     if not content:
-        return {"status": "error", "message": "记忆内容不能为空"}
+        return {"status": "error", "message": _copy(english, "记忆内容不能为空", "Memory text cannot be empty.")}
     if len(content) > 120:
-        return {"status": "error", "message": "记忆内容请控制在 120 字以内"}
+        return {"status": "error", "message": _copy(
+            english, "记忆内容请控制在 120 字以内", "Keep the memory within 120 characters.")}
     # 隐私保护：证件号/银行卡/密码/验证码等不建议存入长期记忆
     hits = detect_sensitive(content)
     if hits:
         return {"status": "error", "code": "SENSITIVE_BLOCKED",
-                "message": "这条内容包含疑似敏感个人信息（证件号/卡号/密码等），为保护隐私不保存在记忆里。"}
+                "message": _copy(
+                    english,
+                    "这条内容包含疑似敏感个人信息（证件号/卡号/密码等），为保护隐私不保存在记忆里。",
+                    "This looks like sensitive personal information, such as an ID, card number, or password, so it was not saved.")}
     category = req.category if req.category in VALID_CATEGORIES else "other"
     db = SessionLocal()
     try:
@@ -2293,7 +2313,8 @@ def add_memory(req: MemoryCreate, request: Request):
                .filter(UserMemory.client_id == user.client_id,
                        UserMemory.content == content).first())
         if dup:
-            return {"status": "error", "message": "这条记忆已经存在啦"}
+            return {"status": "error", "message": _copy(
+                english, "这条记忆已经存在啦", "This memory is already saved.")}
         now = datetime.datetime.utcnow()
         row = UserMemory(category=category, content=content, source="manual",
                          client_id=user.client_id, created_at=now, updated_at=now)
@@ -2301,42 +2322,48 @@ def add_memory(req: MemoryCreate, request: Request):
         db.commit()
         db.refresh(row)
         return {"status": "success", "memory": _memory_dict(row)}
-    except Exception as e:
+    except Exception:
         db.rollback()
         print(f"[memory] 新增失败: {traceback.format_exc()}", flush=True)
-        return {"status": "error", "message": str(e)}
+        return {"status": "error", "message": _copy(english, "记忆保存失败", "Could not save the memory.")}
     finally:
         db.close()
 
 
 @app.patch("/api/memories/{memory_id}")
-def update_memory(memory_id: int, req: MemoryUpdate, request: Request):
+def update_memory(memory_id: int, req: MemoryUpdate, request: Request, locale: str = ""):
     """用户纠正一条记忆。来源字段保留，更新时间会变。"""
     user = require_user(request)
+    english = _viewer_locale(request, user, locale) == "en"
     if not DB_READY or not SessionLocal:
-        return {"status": "error", "message": "数据库未就绪"}
+        return {"status": "error", "message": _copy(english, "数据库未就绪", "Database is not ready.")}
     db = SessionLocal()
     try:
         row = (db.query(UserMemory)
                .filter(UserMemory.id == memory_id,
                        UserMemory.client_id == user.client_id).first())
         if not row:
-            return {"status": "error", "message": "记忆不存在"}
+            return {"status": "error", "message": _copy(english, "记忆不存在", "Memory not found.")}
         if req.content is not None:
             content = req.content.strip()
             if not content:
-                return {"status": "error", "message": "记忆内容不能为空"}
+                return {"status": "error", "message": _copy(english, "记忆内容不能为空", "Memory text cannot be empty.")}
             if len(content) > 120:
-                return {"status": "error", "message": "记忆内容请控制在 120 字以内"}
+                return {"status": "error", "message": _copy(
+                    english, "记忆内容请控制在 120 字以内", "Keep the memory within 120 characters.")}
             if detect_sensitive(content):
                 return {"status": "error", "code": "SENSITIVE_BLOCKED",
-                        "message": "这条内容包含疑似敏感个人信息，为保护隐私不保存在记忆里。"}
+                        "message": _copy(
+                            english,
+                            "这条内容包含疑似敏感个人信息，为保护隐私不保存在记忆里。",
+                            "This looks like sensitive personal information, so it was not saved.")}
             dup = (db.query(UserMemory)
                    .filter(UserMemory.client_id == user.client_id,
                            UserMemory.content == content,
                            UserMemory.id != row.id).first())
             if dup:
-                return {"status": "error", "message": "这条记忆已经存在啦"}
+                return {"status": "error", "message": _copy(
+                    english, "这条记忆已经存在啦", "This memory is already saved.")}
             row.content = content
         if req.category is not None:
             row.category = req.category if req.category in VALID_CATEGORIES else "other"
@@ -2347,29 +2374,30 @@ def update_memory(memory_id: int, req: MemoryUpdate, request: Request):
     except Exception:
         db.rollback()
         print(f"[memory] 修改失败: {traceback.format_exc()}", flush=True)
-        return {"status": "error", "message": "修改失败"}
+        return {"status": "error", "message": _copy(english, "修改失败", "Could not update the memory.")}
     finally:
         db.close()
 
 
 @app.delete("/api/memories/{memory_id}")
-def delete_memory(memory_id: int, request: Request):
+def delete_memory(memory_id: int, request: Request, locale: str = ""):
     user = require_user(request)
+    english = _viewer_locale(request, user, locale) == "en"
     if not DB_READY or not SessionLocal:
-        return {"status": "error", "message": "数据库未就绪"}
+        return {"status": "error", "message": _copy(english, "数据库未就绪", "Database is not ready.")}
     db = SessionLocal()
     try:
         row = (db.query(UserMemory)
                .filter(UserMemory.id == memory_id,
                        UserMemory.client_id == user.client_id).first())
         if not row:
-            return {"status": "error", "message": "记忆不存在"}
+            return {"status": "error", "message": _copy(english, "记忆不存在", "Memory not found.")}
         db.delete(row)
         db.commit()
         return {"status": "success", "deleted_id": memory_id}
-    except Exception as e:
+    except Exception:
         db.rollback()
-        return {"status": "error", "message": str(e)}
+        return {"status": "error", "message": _copy(english, "删除失败", "Could not delete the memory.")}
     finally:
         db.close()
 
@@ -2551,11 +2579,12 @@ def product_info(request: Request, locale: str = ""):
 
 
 @app.get("/api/transition")
-def get_transition(request: Request):
+def get_transition(request: Request, locale: str = ""):
     user = require_user(request)
-    english = _viewer_locale(request, user) == "en"
+    english = _viewer_locale(request, user, locale) == "en"
     if not (DB_READY and SessionLocal):
-        return {"status": "error", "message": "数据库未就绪", "transition": {}, "goals": []}
+        return {"status": "error", "message": _copy(english, "数据库未就绪", "Database is not ready."),
+                "transition": {}, "goals": []}
     db = SessionLocal()
     try:
         profile_row = db.query(TransitionProfile).filter(
@@ -2585,10 +2614,11 @@ def get_transition(request: Request):
 
 
 @app.put("/api/transition")
-def put_transition(req: TransitionUpdate, request: Request):
+def put_transition(req: TransitionUpdate, request: Request, locale: str = ""):
     user = require_user(request)
+    english = _viewer_locale(request, user, locale) == "en"
     if not (DB_READY and SessionLocal):
-        return {"status": "error", "message": "数据库未就绪"}
+        return {"status": "error", "message": _copy(english, "数据库未就绪", "Database is not ready.")}
     db = SessionLocal()
     try:
         row = db.query(TransitionProfile).filter(
@@ -2612,22 +2642,23 @@ def put_transition(req: TransitionUpdate, request: Request):
     except Exception:
         db.rollback()
         print(f"[goals] 方向保存失败: {traceback.format_exc()}", flush=True)
-        return {"status": "error", "message": "方向保存失败"}
+        return {"status": "error", "message": _copy(
+            english, "方向保存失败", "Could not save the direction.")}
     finally:
         db.close()
 
 
 @app.post("/api/goals")
-def create_goal(req: GoalCreate, request: Request):
+def create_goal(req: GoalCreate, request: Request, locale: str = ""):
     user = require_user(request)
-    english = _viewer_locale(request, user) == "en"
+    english = _viewer_locale(request, user, locale) == "en"
     title = _clip_text(req.title, 80)
     if not title:
-        return {"status": "error", "message": "目标标题不能为空"}
+        return {"status": "error", "message": _copy(english, "目标标题不能为空", "The goal title cannot be empty.")}
     status = req.status if req.status in GOAL_STATUSES else "active"
     progress = max(0, min(100, int(req.progress or 0)))
     if not (DB_READY and SessionLocal):
-        return {"status": "error", "message": "数据库未就绪"}
+        return {"status": "error", "message": _copy(english, "数据库未就绪", "Database is not ready.")}
     db = SessionLocal()
     try:
         if status == "active":
@@ -2651,33 +2682,35 @@ def create_goal(req: GoalCreate, request: Request):
         return {"status": "success", "goal": _goal_dict(row, [])}
     except Exception:
         db.rollback()
-        return {"status": "error", "message": "目标保存失败"}
+        return {"status": "error", "message": _copy(english, "目标保存失败", "Could not save the goal.")}
     finally:
         db.close()
 
 
 @app.patch("/api/goals/{goal_id}")
-def patch_goal(goal_id: int, req: GoalPatch, request: Request):
+def patch_goal(goal_id: int, req: GoalPatch, request: Request, locale: str = ""):
     """用户直接改正目标。这是纠正模型或自己记错时的入口。"""
     user = require_user(request)
-    english = _viewer_locale(request, user) == "en"
+    english = _viewer_locale(request, user, locale) == "en"
     if not (DB_READY and SessionLocal):
-        return {"status": "error", "message": "数据库未就绪"}
+        return {"status": "error", "message": _copy(english, "数据库未就绪", "Database is not ready.")}
     db = SessionLocal()
     try:
         row = _owned_goal(db, user, goal_id)
         if not row:
-            return {"status": "error", "message": "目标不存在"}
+            return {"status": "error", "message": _copy(english, "目标不存在", "Goal not found.")}
         if req.title is not None:
             title = _clip_text(req.title, 80)
             if not title:
-                return {"status": "error", "message": "目标标题不能为空"}
+                return {"status": "error", "message": _copy(english, "目标标题不能为空", "The goal title cannot be empty.")}
             row.title = title
         if req.detail is not None:
             row.detail = _clip_text(req.detail, 500)
         if req.status is not None:
             if req.status not in GOAL_STATUSES:
-                return {"status": "error", "message": "状态只能是 active、paused、done、dropped"}
+                return {"status": "error", "message": _copy(
+                    english, "状态只能是 active、paused、done、dropped",
+                    "Status must be active, paused, done, or dropped.")}
             if req.status == "active" and row.status != "active":
                 active = db.query(CareerGoal).filter(
                     CareerGoal.client_id == user.client_id,
@@ -2696,21 +2729,22 @@ def patch_goal(goal_id: int, req: GoalPatch, request: Request):
         return {"status": "success", "goal": _goal_dict(row)}
     except Exception:
         db.rollback()
-        return {"status": "error", "message": "目标更新失败"}
+        return {"status": "error", "message": _copy(english, "目标更新失败", "Could not update the goal.")}
     finally:
         db.close()
 
 
 @app.delete("/api/goals/{goal_id}")
-def delete_goal(goal_id: int, request: Request):
+def delete_goal(goal_id: int, request: Request, locale: str = ""):
     user = require_user(request)
+    english = _viewer_locale(request, user, locale) == "en"
     if not (DB_READY and SessionLocal):
-        return {"status": "error", "message": "数据库未就绪"}
+        return {"status": "error", "message": _copy(english, "数据库未就绪", "Database is not ready.")}
     db = SessionLocal()
     try:
         row = _owned_goal(db, user, goal_id)
         if not row:
-            return {"status": "error", "message": "目标不存在"}
+            return {"status": "error", "message": _copy(english, "目标不存在", "Goal not found.")}
         db.query(GoalCheckIn).filter(
             GoalCheckIn.goal_id == row.id, GoalCheckIn.client_id == user.client_id).delete()
         db.delete(row)
@@ -2718,24 +2752,26 @@ def delete_goal(goal_id: int, request: Request):
         return {"status": "success", "deleted_id": goal_id}
     except Exception:
         db.rollback()
-        return {"status": "error", "message": "目标删除失败"}
+        return {"status": "error", "message": _copy(english, "目标删除失败", "Could not delete the goal.")}
     finally:
         db.close()
 
 
 @app.post("/api/goals/{goal_id}/checkins")
-def add_checkin(goal_id: int, req: CheckInCreate, request: Request):
+def add_checkin(goal_id: int, req: CheckInCreate, request: Request, locale: str = ""):
     user = require_user(request)
+    english = _viewer_locale(request, user, locale) == "en"
     note = _clip_text(req.note, 500)
     if not note and req.progress is None:
-        return {"status": "error", "message": "写一句进展，或给出新的进度"}
+        return {"status": "error", "message": _copy(
+            english, "写一句进展，或给出新的进度", "Write a progress note, or set a new progress value.")}
     if not (DB_READY and SessionLocal):
-        return {"status": "error", "message": "数据库未就绪"}
+        return {"status": "error", "message": _copy(english, "数据库未就绪", "Database is not ready.")}
     db = SessionLocal()
     try:
         goal = _owned_goal(db, user, goal_id)
         if not goal:
-            return {"status": "error", "message": "目标不存在"}
+            return {"status": "error", "message": _copy(english, "目标不存在", "Goal not found.")}
         progress = goal.progress
         if req.progress is not None:
             progress = max(0, min(100, int(req.progress)))
@@ -2752,24 +2788,25 @@ def add_checkin(goal_id: int, req: CheckInCreate, request: Request):
                 "goal": _goal_dict(goal)}
     except Exception:
         db.rollback()
-        return {"status": "error", "message": "进展保存失败"}
+        return {"status": "error", "message": _copy(english, "进展保存失败", "Could not save the check-in.")}
     finally:
         db.close()
 
 
 @app.post("/api/goals/apply")
-def apply_goal_proposal(req: ProposalApply, request: Request):
+def apply_goal_proposal(req: ProposalApply, request: Request, locale: str = ""):
     """用户确认或改正一条模型建议后，才写入目标。"""
     user = require_user(request)
-    english = _viewer_locale(request, user) == "en"
+    english = _viewer_locale(request, user, locale) == "en"
     proposal, _msg = normalize_goal_proposal({
         "action": req.action, "goal_id": req.goal_id, "title": req.title,
         "progress": req.progress, "note": req.note,
     })
     if not proposal:
-        return {"status": "error", "message": "这条建议不完整，没有写入"}
+        return {"status": "error", "message": _copy(
+            english, "这条建议不完整，没有写入", "This suggestion is incomplete, so it was not saved.")}
     if not (DB_READY and SessionLocal):
-        return {"status": "error", "message": "数据库未就绪"}
+        return {"status": "error", "message": _copy(english, "数据库未就绪", "Database is not ready.")}
     db = SessionLocal()
     try:
         now = datetime.datetime.utcnow()
@@ -2799,7 +2836,8 @@ def apply_goal_proposal(req: ProposalApply, request: Request):
             return {"status": "success", "goal": _goal_dict(goal)}
         goal = _owned_goal(db, user, proposal["goal_id"])
         if not goal:
-            return {"status": "error", "message": "目标不存在，建议没有写入"}
+            return {"status": "error", "message": _copy(
+                english, "目标不存在，建议没有写入", "Goal not found, so the suggestion was not saved.")}
         if proposal["progress"] is not None:
             goal.progress = proposal["progress"]
         goal.source = "confirmed"
@@ -2813,7 +2851,8 @@ def apply_goal_proposal(req: ProposalApply, request: Request):
         return {"status": "success", "goal": _goal_dict(goal)}
     except Exception:
         db.rollback()
-        return {"status": "error", "message": "建议没有写入"}
+        return {"status": "error", "message": _copy(
+            english, "建议没有写入", "The suggestion was not saved.")}
     finally:
         db.close()
 
@@ -2825,7 +2864,7 @@ def transition_lookback(request: Request, days: int = 30, locale: str = ""):
     loc = _viewer_locale(request, user, locale)
     english = loc == "en"
     if not (DB_READY and SessionLocal):
-        return {"status": "error", "message": "数据库未就绪"}
+        return {"status": "error", "message": _copy(english, "数据库未就绪", "Database is not ready.")}
     pro = is_pro(user.client_id)
     max_days = PRO_LOOKBACK_DAYS if pro else FREE_LOOKBACK_DAYS
     requested = max(1, int(days or FREE_LOOKBACK_DAYS))
@@ -3016,14 +3055,18 @@ def account_export(request: Request, format: str = "json"):
 def _run_account_delete(user, confirm: bool, password: str, scope: str, english: bool = False):
     if not confirm:
         return {"status": "error", "code": "CONFIRM_REQUIRED",
-                "message": "请传 confirm=true。删除前可以先导出。"}
+                "message": _copy(
+                    english, "请传 confirm=true。删除前可以先导出。",
+                    "Send confirm=true. You can export before deleting.")}
     scope = scope if scope in {"data", "account"} else "data"
     if not user.is_guest:
         if not password or not verify_password(password, user.password_hash):
             return {"status": "error", "code": "PASSWORD_REQUIRED",
-                    "message": "删除需要当前密码。试用账号只需 confirm=true。"}
+                    "message": _copy(
+                        english, "删除需要当前密码。试用账号只需 confirm=true。",
+                        "Deleting requires your current password. A demo account only needs confirm=true.")}
     if not (DB_READY and SessionLocal):
-        return {"status": "error", "message": "数据库未就绪"}
+        return {"status": "error", "message": _copy(english, "数据库未就绪", "Database is not ready.")}
     db = SessionLocal()
     billing = "not_checked"
     try:
@@ -3068,23 +3111,23 @@ def _run_account_delete(user, confirm: bool, password: str, scope: str, english:
 
 
 @app.post("/api/account/delete")
-def account_delete(req: AccountDelete, request: Request):
+def account_delete(req: AccountDelete, request: Request, locale: str = ""):
     user = require_user(request)
-    english = _viewer_locale(request, user) == "en"
+    english = _viewer_locale(request, user, locale) == "en"
     return _run_account_delete(user, req.confirm, req.password, req.scope, english)
 
 
 @app.delete("/api/account/data")
-def account_delete_data(request: Request, confirm: bool = False, password: str = ""):
+def account_delete_data(request: Request, confirm: bool = False, password: str = "", locale: str = ""):
     user = require_user(request)
-    english = _viewer_locale(request, user) == "en"
+    english = _viewer_locale(request, user, locale) == "en"
     return _run_account_delete(user, confirm, password, "data", english)
 
 
 @app.delete("/api/account")
-def account_delete_all(request: Request, confirm: bool = False, password: str = ""):
+def account_delete_all(request: Request, confirm: bool = False, password: str = "", locale: str = ""):
     user = require_user(request)
-    english = _viewer_locale(request, user) == "en"
+    english = _viewer_locale(request, user, locale) == "en"
     return _run_account_delete(user, confirm, password, "account", english)
 
 
@@ -3292,10 +3335,14 @@ def set_pro_status(client_id: str, active: bool,
 
 
 @app.post("/api/stripe/create-checkout-session")
-def create_checkout_session(req: CheckoutRequest):
+def create_checkout_session(req: CheckoutRequest, request: Request):
+    english = _viewer_locale(request, explicit=req.locale or "") == "en"
     if not stripe_ready():
         return {"status": "error", "code": "STRIPE_NOT_CONFIGURED",
-                "message": "Stripe 尚未配置：请在 Render 环境变量中填入 STRIPE_SECRET_KEY 与 STRIPE_PRICE_ID"}
+                "message": _copy(
+                    english,
+                    "Stripe 尚未配置：请在 Render 环境变量中填入 STRIPE_SECRET_KEY 与 STRIPE_PRICE_ID",
+                    "Stripe is not configured. Set STRIPE_SECRET_KEY and STRIPE_PRICE_ID. Payments are not enabled.")}
     if not req.client_id:
         return {"status": "error", "message": "缺少 client_id"}
     try:
@@ -3437,7 +3484,9 @@ def chat(request: ChatRequest, http_request: Request):
     image_desc = ""
     if request.image_data:
         if not request.image_data.startswith("data:image/") or len(request.image_data) > MAX_IMAGE_B64:
-            raise HTTPException(status_code=413, detail="图片过大或不支持，请小于 4MB")
+            raise HTTPException(status_code=413, detail=_copy(
+                locale == "en", "图片过大或不支持，请小于 4MB",
+                "The image is too large or unsupported. Please use one under 4 MB."))
         image_desc = ds_vl_describe(request.image_data, request.user_message)
         # 代码层兜底：即使 VL 提示词没守住，敏感内容也不能进入对话与记忆链路
         image_desc = sanitize_vl_description(image_desc)
@@ -3458,10 +3507,13 @@ def chat(request: ChatRequest, http_request: Request):
                 return {
                     "status": "error",
                     "code": "GUEST_LIMIT",
-                    "message": "试用对话已用完。注册时把这次的 token 放进 guest_token，目标和记忆会转到正式账号。",
+                    "message": _copy(
+                        locale == "en",
+                        "试用对话已用完。注册时把这次的 token 放进 guest_token，目标和记忆会转到正式账号。",
+                        "The demo messages are used up. When you register, send this token as guest_token to keep the goals and memories."),
                     "messages_used": used,
                     "messages_limit": GUEST_MESSAGE_LIMIT,
-                    "disclaimer": DISCLAIMER,
+                    "disclaimer": disclaimer_for_locale(locale),
                 }
         if db:
             last_record = (db.query(ChatHistory)
@@ -3773,13 +3825,15 @@ def _preview_user(request: Request):
 
 
 @app.get("/api/voice-preview/{char_id}")
-def voice_preview(char_id: str, request: Request, variant: str = "main", client_id: str = ""):
+def voice_preview(char_id: str, request: Request, variant: str = "main",
+                  client_id: str = "", locale: str = ""):
     """试听。未登录、免费、试用只用 Edge。Pro 在额度内才用 CosyVoice。"""
     config = CHARACTERS.get(char_id)
     if not config:
-        return {"status": "error", "message": "角色不存在"}
+        english = _viewer_locale(request, explicit=locale) == "en"
+        return {"status": "error", "message": _copy(english, "角色不存在", "Character not found.")}
     user = _preview_user(request)
-    english = _viewer_locale(request, user) == "en"
+    english = _viewer_locale(request, user, locale) == "en"
     premium = _premium_user(user) if user else False
     owner_id = user.client_id if user else ""
     key_fp = hashlib.md5((ds_tts_key() + "|" + sf_tts_key() + "|v4-voice-plan").encode()).hexdigest()[:8]
@@ -3827,7 +3881,7 @@ def voice_preview(char_id: str, request: Request, variant: str = "main", client_
                     "X-Voice-Engine": "edge", "X-Voice-Reason": reason})
     except Exception as e:
         print(f"[voice-preview] 生成失败: {e}", flush=True)
-    return {"status": "error", "message": "试听生成失败"}
+    return {"status": "error", "message": _copy(english, "试听生成失败", "Could not generate the preview.")}
 
 
 class AuditionRequest(BaseModel):
