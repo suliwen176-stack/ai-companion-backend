@@ -92,6 +92,43 @@ class CompanionApiTests(unittest.TestCase):
         self.assertNotIn("400-161-9995", phones)
         self.assertEqual(body["free_memory_limit"], chat_backend.FREE_MEMORY_LIMIT)
 
+    def test_landing_events_are_stored_like_page_views(self):
+        visitor = "b7e1c0a2-4d55-4b18-9f01-landingvisit01"
+        meta = "page=landing;src=newsletter;med=email;cmp=dec"
+        viewed = self.client.post("/api/track", json={
+            "client_id": visitor, "event": "page_view", "meta": meta})
+        self.assertEqual(viewed.json()["status"], "success")
+        trial = self.client.post("/api/track", json={
+            "client_id": visitor, "event": "trial_click", "meta": "src=newsletter;med=email;cmp=dec"})
+        registered = self.client.post("/api/track", json={
+            "client_id": visitor, "event": "register_click", "meta": "src=newsletter"})
+        self.assertEqual(trial.json()["status"], "success")
+        self.assertEqual(registered.json()["status"], "success")
+        ignored = self.client.post("/api/track", json={
+            "client_id": visitor, "event": "purchase_click", "meta": "page=landing"})
+        self.assertEqual(ignored.json()["status"], "ignored")
+        empty = self.client.post("/api/track", json={
+            "client_id": "", "event": "page_view", "meta": meta})
+        self.assertEqual(empty.json()["status"], "success")
+        db = chat_backend.SessionLocal()
+        try:
+            rows = (db.query(chat_backend.EventLog)
+                    .filter(chat_backend.EventLog.client_id == visitor)
+                    .order_by(chat_backend.EventLog.id.asc()).all())
+            stored = [(row.event, row.meta) for row in rows]
+            self.assertEqual(stored, [
+                ("page_view", meta),
+                ("trial_click", "src=newsletter;med=email;cmp=dec"),
+                ("register_click", "src=newsletter"),
+            ])
+            dropped = db.query(chat_backend.EventLog).filter(
+                chat_backend.EventLog.meta == meta,
+                chat_backend.EventLog.client_id == "").count()
+            self.assertEqual(dropped, 0)
+        finally:
+            db.close()
+        self.assertEqual(self.client.get("/api/metrics").status_code, 401)
+
     def test_diagnostics_and_cron_require_secret(self):
         for path in ("/api/db-check", "/api/tts-diagnose", "/api/metrics"):
             denied = self.client.get(path)

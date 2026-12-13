@@ -2194,8 +2194,11 @@ class TrackRequest(BaseModel):
 
 @app.post("/api/track")
 def track(req: TrackRequest):
-    """前端埋点入口：session_start 等客户端事件"""
-    allowed = {"session_start", "page_view", "voice_preview", "character_switch"}
+    """前端埋点入口。落地页的试用和注册点击与 page_view 同样入库。"""
+    allowed = {
+        "session_start", "page_view", "voice_preview", "character_switch",
+        "trial_click", "register_click",
+    }
     if req.event not in allowed:
         return {"status": "ignored", "message": f"事件 {req.event} 不在白名单"}
     log_event(req.client_id, req.event, req.meta)
