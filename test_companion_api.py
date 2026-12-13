@@ -599,6 +599,58 @@ class CompanionApiTests(unittest.TestCase):
         self.assertIsNone(han.search(limited.json()["message"]))
         self.assertIn("minutes", limited.json()["message"])
 
+    def test_remaining_english_auth_and_chat_copy(self):
+        han = re.compile(r"[\u4e00-\u9fff]")
+        email = "register-limit@example.com"
+        for _ in range(5):
+            self.client.post("/api/auth/login", json={
+                "email": email, "password": "wrong-password", "locale": "en"})
+        register_limited = self.client.post("/api/auth/register", json={
+            "email": email, "password": "password123",
+            "confirm_adult": True, "locale": "en"})
+        self.assertIsNone(han.search(register_limited.json()["message"]))
+        self.assertIn("minutes", register_limited.json()["message"])
+
+        with patch.object(chat_backend, "DB_READY", False):
+            not_ready = self.client.post("/api/auth/guest", json={
+                "confirm_adult": True, "locale": "en"})
+        self.assertIsNone(han.search(not_ready.json()["message"]))
+
+        with patch.object(chat_backend, "_guest_ip_limited", return_value=True):
+            guest_limited = self.client.post(
+                "/api/auth/guest",
+                json={"confirm_adult": True},
+                headers={"Accept-Language": "en"})
+        self.assertEqual(guest_limited.json()["code"], "GUEST_RATE_LIMIT")
+        self.assertIsNone(han.search(guest_limited.json()["message"]))
+
+        with patch.object(chat_backend, "_purge_expired_guests", side_effect=RuntimeError("boom")):
+            failed = self.client.post("/api/auth/guest", json={
+                "confirm_adult": True, "locale": "en"})
+        self.assertIsNone(han.search(failed.json()["message"]))
+
+        registered = self._register(confirm_adult=True, locale="en")
+        token = registered.json()["token"]
+        self.client.patch("/api/auth/profile", headers=self._auth(token),
+                          json={"confirm_adult": False})
+        blocked = self.client.post("/api/chat", headers=self._auth(token), json={
+            "user_message": "hello", "locale": "en", "voice_enabled": False})
+        self.assertEqual(blocked.json()["code"], "MINOR_BLOCKED")
+        self.assertIsNone(han.search(blocked.json()["message"]))
+        self.assertIsNone(han.search(blocked.json()["disclaimer"]))
+
+        self.client.patch("/api/auth/profile", headers=self._auth(token),
+                          json={"confirm_adult": True, "locale": "en"})
+        with patch.object(chat_backend.client_chat.chat.completions, "create",
+                          return_value=_reply("One small step is enough.")):
+            chat = self.client.post(
+                "/api/chat",
+                headers={**self._auth(token), "Accept-Language": "en"},
+                json={"user_message": "Where do I start?", "voice_enabled": False})
+        self.assertEqual(chat.json()["compliance"]["ai_disclosure"],
+                         "Replies come from an AI, not a person.")
+        self.assertIsNone(han.search(chat.json()["compliance"]["ai_disclosure"]))
+
     def test_dashscope_base_stays_beijing_until_configured(self):
         previous = os.environ.pop("DASHSCOPE_HTTP_BASE", None)
         try:

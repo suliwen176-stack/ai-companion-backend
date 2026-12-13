@@ -28,7 +28,6 @@ from sqlalchemy import UniqueConstraint, create_engine, Column, Integer, String,
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 from companion_career import (
-    AI_DISCLOSURE,
     ai_disclosure_for_locale,
     CANNOT_NOTIFY,
     CANNOT_NOTIFY_EN,
@@ -687,7 +686,10 @@ def auth_register(req: AuthRequest):
     gate_key = email or phone
     gate = _login_gate(gate_key)
     if gate:
-        return {"status": "error", "message": f"尝试过于频繁，请 {max(gate // 60, 1)} 分钟后再试"}
+        minutes = max(gate // 60, 1)
+        return {"status": "error", "message": (
+            f"Too many attempts. Try again in {minutes} minutes."
+            if english else f"尝试过于频繁，请 {minutes} 分钟后再试")}
     if (req.emergency_contact_name or req.emergency_contact_phone):
         checked = validate_emergency_contact(
             req.emergency_contact_name or "", req.emergency_contact_phone or "",
@@ -792,11 +794,14 @@ def auth_guest(req: GuestRequest, request: Request):
                 "message": ("Confirm that you are 18 or older before the demo."
                             if english else "试用前请确认你已年满 18 周岁。")}
     if not (DB_READY and SessionLocal):
-        return {"status": "error", "message": "数据库未就绪，请稍后再试"}
+        return {"status": "error", "message": (
+            "Database is not ready. Try again shortly." if english else "数据库未就绪，请稍后再试")}
     ip = _client_ip(request)
     if _guest_ip_limited(ip):
         return {"status": "error", "code": "GUEST_RATE_LIMIT",
-                "message": "试用创建过于频繁，请稍后再试或直接注册。"}
+                "message": (
+                    "Too many demo sessions. Try again later, or register."
+                    if english else "试用创建过于频繁，请稍后再试或直接注册。")}
     db = SessionLocal()
     try:
         _purge_expired_guests(db)
@@ -831,7 +836,8 @@ def auth_guest(req: GuestRequest, request: Request):
     except Exception:
         db.rollback()
         print(f"[auth] 试用创建失败: {traceback.format_exc()}", flush=True)
-        return {"status": "error", "message": "试用创建失败，请稍后再试"}
+        return {"status": "error", "message": (
+            "Could not start the demo. Try again shortly." if english else "试用创建失败，请稍后再试")}
     finally:
         db.close()
 
@@ -3347,20 +3353,25 @@ def dispatch_tool(name: str, args: dict, proposals: list) -> str:
 @app.post("/api/chat")
 def chat(request: ChatRequest, http_request: Request):
     user = require_user(http_request)
+    locale = resolve_locale(
+        request.locale, http_request.headers.get("accept-language", ""), user.locale or "")
     if user.adult_confirmed == 0:
+        english = locale == "en"
         return {
             "status": "error",
             "code": "MINOR_BLOCKED",
-            "message": "本服务只向年满 18 周岁的人提供拟人化陪伴。已有数据可以导出或删除。",
-            "disclaimer": DISCLAIMER,
+            "message": (
+                "This companion is only for adults 18 or older. You can still export or delete data you already have."
+                if english else
+                "本服务只向年满 18 周岁的人提供拟人化陪伴。已有数据可以导出或删除。"
+            ),
+            "disclaimer": disclaimer_for_locale(locale),
         }
     cid = user.client_id
     char_id = request.character_id if request.character_id in CHARACTERS else DEFAULT_CHAR_ID
     char_config = CHARACTERS[char_id]
     # 双模式：显式换挡优先，否则按语义+时段自动识别
     mode = detect_mode(request.user_message, request.mode)
-    locale = resolve_locale(
-        request.locale, http_request.headers.get("accept-language", ""), user.locale or "")
     crisis = detect_crisis(request.user_message or "")
 
     # 多模态：图片先经 Qwen-VL 客观描述，人格化回复仍由 DeepSeek 完成
@@ -3561,7 +3572,7 @@ def chat(request: ChatRequest, http_request: Request):
                 "needs_adult_confirm": user.adult_confirmed is None,
                 "is_guest": bool(user.is_guest),
                 "locale": locale,
-                "ai_disclosure": AI_DISCLOSURE,
+                "ai_disclosure": ai_disclosure_for_locale(locale),
             },
             "disclaimer": disclaimer_for_locale(locale),
         }
