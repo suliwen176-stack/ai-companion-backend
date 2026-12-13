@@ -47,6 +47,10 @@ def _reply(text, emotion="thinking"):
     return _Resp(_Msg(body))
 
 
+def _reply_raw(text):
+    return _Resp(_Msg(text))
+
+
 class CompanionApiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -991,6 +995,156 @@ class CompanionApiTests(unittest.TestCase):
         self.assertIn("not configured", stripe_en.json()["message"].lower())
         self.assertIn("尚未配置", stripe_zh.json()["message"])
         self.assertIsNone(han.search(stripe_header.json()["message"]))
+
+    def test_english_export_and_unconfirmed_chat_memories(self):
+        han = re.compile(r"[\u4e00-\u9fff]")
+        english_user = self.client.post("/api/auth/register", json={
+            "email": "export-en@example.com",
+            "password": "password123",
+            "confirm_adult": True,
+            "locale": "en",
+        })
+        headers = self._auth(english_user.json()["token"])
+        self.client.post("/api/memories", headers=headers, json={
+            "category": "work", "content": "作品集草稿保持原文"})
+        exported = self.client.get("/api/account/export", headers=headers).json()
+        self.assertEqual(exported["locale"], "en")
+        self.assertIn("AI companion", exported["disclaimer"])
+        self.assertIsNone(han.search(exported["disclaimer"]))
+        self.assertTrue(exported["markdown"].startswith("# My companion data export"))
+        self.assertIn("Exported at:", exported["markdown"])
+        self.assertIn("作品集草稿保持原文", exported["markdown"])
+        self.assertNotIn("我的陪伴数据导出", exported["markdown"])
+        self.assertNotIn("导出时间", exported["markdown"])
+        self.assertNotIn("记于", exported["markdown"])
+        markdown = self.client.get("/api/account/export?format=markdown", headers=headers)
+        self.assertIn("My companion data export", markdown.text)
+        self.assertNotIn("我的陪伴数据导出", markdown.text)
+
+        chinese = self._register(confirm_adult=True)
+        zh_headers = self._auth(chinese.json()["token"])
+        self.client.post("/api/goals", headers=zh_headers, json={"title": "导出用的中文目标"})
+        zh_export = self.client.get("/api/account/export", headers=zh_headers).json()
+        self.assertIn("# 我的陪伴数据导出", zh_export["markdown"])
+        self.assertIn("导出时间", zh_export["markdown"])
+        self.assertIn("导出用的中文目标", zh_export["markdown"])
+        self.assertIn("我是 AI 陪伴", zh_export["disclaimer"])
+        overridden = self.client.get("/api/account/export?locale=en", headers=zh_headers).json()
+        self.assertEqual(overridden["locale"], "en")
+        self.assertIsNone(han.search(overridden["disclaimer"]))
+        self.assertIn("导出用的中文目标", overridden["markdown"])
+
+        viewer_en = type("UserView", (), {"locale": "zh-CN", "client_id": "x", "id": 1, "is_guest": 0})()
+        viewer_zh = type("UserView", (), {"locale": "zh-CN", "client_id": "x", "id": 1, "is_guest": 0})()
+        with patch.object(chat_backend, "require_user", return_value=viewer_en), \
+                patch.object(chat_backend, "DB_READY", False):
+            not_ready = self.client.get("/api/account/export?locale=en", headers=headers)
+        with patch.object(chat_backend, "require_user", return_value=viewer_zh), \
+                patch.object(chat_backend, "DB_READY", False):
+            not_ready_zh = self.client.get("/api/account/export", headers=zh_headers)
+        self.assertEqual(not_ready.json()["message"], "Database is not ready.")
+        self.assertEqual(not_ready_zh.json()["message"], "数据库未就绪")
+
+        kept = self.client.post("/api/memories", headers=headers, json={
+            "category": "goal", "content": "Keep this written memory"})
+        kept_id = kept.json()["memory"]["id"]
+        created = datetime.datetime.utcnow()
+        db = chat_backend.SessionLocal()
+        try:
+            stale = chat_backend.UserMemory(
+                category="work",
+                content="Leaving retail for product operations",
+                source="auto",
+                client_id=english_user.json()["client_id"],
+                created_at=created,
+                updated_at=created + datetime.timedelta(milliseconds=40),
+            )
+            db.add(stale)
+            db.commit()
+            db.refresh(stale)
+            stale_id = stale.id
+        finally:
+            db.close()
+        listed = self.client.get("/api/memories?locale=en", headers=headers).json()
+        shown = next(item for item in listed["memories"] if item["id"] == stale_id)
+        self.assertEqual(shown["updated_at"], shown["created_at"])
+        self.assertTrue(shown["confirmed"])
+        self.assertTrue(any(item["id"] == kept_id for item in listed["memories"]))
+
+        original = chat_backend.AUTO_EXTRACT
+        chat_backend.AUTO_EXTRACT = True
+        try:
+            payload = json.dumps([{
+                "category": "event",
+                "content": "One portfolio case rewrite is still unfinished.",
+            }])
+            with patch.object(chat_backend.client_chat.chat.completions, "create",
+                              return_value=_reply_raw(payload)):
+                chat_backend.extract_memories_async(
+                    "I am stuck rewriting one portfolio case.",
+                    english_user.json()["client_id"],
+                    "en",
+                )
+        finally:
+            chat_backend.AUTO_EXTRACT = original
+        after = self.client.get("/api/memories?locale=en", headers=headers).json()
+        self.assertFalse(any("unfinished" in item["content"] for item in after["memories"]))
+        self.assertTrue(any(item["content"] == "Keep this written memory" for item in after["memories"]))
+        suggestion = next(item for item in after["suggestions"] if "unfinished" in item["content"])
+        self.assertEqual(suggestion["status"], "pending")
+        self.assertFalse(suggestion["counts"])
+        self.assertEqual(suggestion["updated_at"], suggestion["created_at"])
+        self.assertIsNone(han.search(suggestion["content"]))
+        prompt = chat_backend.build_system_prompt(
+            "girl", "portfolio", "push", english_user.json()["client_id"], locale="en")
+        self.assertNotIn("unfinished", prompt)
+        self.assertIn("Keep this written memory", prompt)
+        confirmed = self.client.post(
+            f"/api/memories/{suggestion['id']}/confirm?locale=en", headers=headers)
+        self.assertEqual(confirmed.json()["memory"]["source"], "auto")
+        self.assertTrue(confirmed.json()["memory"]["confirmed"])
+        self.assertEqual(
+            confirmed.json()["memory"]["updated_at"], confirmed.json()["memory"]["created_at"])
+        visible = self.client.get("/api/memories", headers=headers).json()
+        self.assertTrue(any(item["id"] == suggestion["id"] for item in visible["memories"]))
+        self.assertTrue(any(item["id"] == kept_id for item in visible["memories"]))
+        history = self.client.get("/api/history", headers=headers).json()
+        self.assertEqual(history["messages"], [])
+        self.assertNotIn("You are back", json.dumps(history))
+
+        with patch.object(chat_backend, "ds_tts_key", return_value=""):
+            asr_en = self.client.post("/api/asr", json={
+                "audio": "data:audio/webm;base64,AAAA", "locale": "en"})
+            asr_zh = self.client.post("/api/asr", json={"audio": "data:audio/webm;base64,AAAA"})
+        self.assertEqual(asr_en.status_code, 503)
+        self.assertIsNone(han.search(asr_en.json()["detail"]))
+        self.assertIn("语音识别未配置", asr_zh.json()["detail"])
+        with patch.object(chat_backend, "ds_tts_key", return_value="present-not-called"):
+            bad_audio = self.client.post("/api/asr", json={"audio": "not-audio", "locale": "en"})
+        self.assertEqual(bad_audio.status_code, 400)
+        self.assertIsNone(han.search(bad_audio.json()["detail"]))
+
+        with patch.object(chat_backend, "_ds_tts", return_value=False) as paid:
+            free_preview = self.client.post(
+                "/api/tts-audition?locale=en", headers=headers, json={"voice": "longyuan_v2"})
+            self.assertEqual(free_preview.status_code, 403)
+            self.assertEqual(free_preview.json()["code"], "PRO_REQUIRED")
+            self.assertIsNone(han.search(free_preview.json()["message"]))
+            with patch.object(chat_backend, "_premium_user", return_value=True), \
+                    patch.object(chat_backend, "ds_tts_key", return_value=""):
+                missing_key = self.client.post(
+                    "/api/tts-audition?locale=en", headers=headers, json={"voice": "longyuan_v2"})
+            self.assertEqual(missing_key.json()["message"], "Voice preview is not configured.")
+            with patch.object(chat_backend, "_premium_user", return_value=True), \
+                    patch.object(chat_backend, "ds_tts_key", return_value="test-key"), \
+                    patch.object(chat_backend, "decide_tts", return_value={
+                        "allow_paid": False, "reason": "quota_exhausted", "period": "2026-12"}):
+                blocked = self.client.post(
+                    "/api/tts-audition?locale=en", headers=headers, json={"voice": "longyuan_v2"})
+            self.assertEqual(blocked.json()["code"], "QUOTA_EXHAUSTED")
+            self.assertIsNone(han.search(blocked.json()["message"]))
+            self.assertIn("No paid voice", blocked.json()["message"])
+            paid.assert_not_called()
 
     def test_dashscope_base_stays_beijing_until_configured(self):
         previous = os.environ.pop("DASHSCOPE_HTTP_BASE", None)
