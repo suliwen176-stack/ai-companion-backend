@@ -20,7 +20,7 @@ services:
       - key: BACKEND_URL
         value: https://saki-ai-backend.onrender.com
       - key: CRON_SECRET
-        sync: false          # 自己设一串随机字符串，并与 Web Service 保持一致
+        sync: false          # 必填，且必须与 Web Service 相同。未配置时早安接口会拒绝所有请求。
       - key: DATABASE_URL
         sync: false          # 与 Web Service 相同（IPv4 Session Pooler 串）
       - key: DEEPSEEK_API_KEY
