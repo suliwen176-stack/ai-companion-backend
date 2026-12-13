@@ -660,7 +660,9 @@ def _bigrams(text: str) -> set:
 
 def select_memories_for_prompt(items: list, user_message: str = "",
                                mode: str = "neutral", limit: int = 12) -> list:
-    """提示词里优先目标、工作、事件。纯偏好没有字面相关就不塞进去。"""
+    """提示词里优先目标、工作、事件。纯偏好没有字面相关就不塞进去。
+    尚未确认的抽取建议不进入提示词。"""
+    items = [item for item in (items or []) if memory_is_confirmed((item or {}).get("source") or "")]
     msg_bi = _bigrams(user_message)
     boost_cats = MODE_CATEGORY_BOOST.get(mode, set())
 
@@ -721,19 +723,124 @@ def validate_emergency_contact(name: str = "", phone: str = "",
     return {"ok": True, "name": name[:40], "phone": phone[:20], "consent": True}
 
 
-def render_export_markdown(payload: dict) -> str:
-    """把导出 JSON 收成可读文本。"""
+_EXPORT_SOURCE_EN = {
+    "manual": "you wrote this",
+    "auto": "from the chat, confirmed",
+    "suggestion": "not confirmed",
+    "seed": "early example",
+    "reflection": "daily summary",
+    "user": "you wrote this",
+    "confirmed": "you confirmed this",
+}
+
+
+def memory_is_confirmed(source: str = "") -> bool:
+    """自动抽取的建议在用户确认前不算一条记忆。"""
+    return (source or "manual") != "suggestion"
+
+
+def memory_extract_prompt(locale: str = "zh-CN") -> str:
+    """聊天后抽取事实的提示。英文对话用英文写事实，不把用户原话翻成中文。"""
+    if resolve_locale(locale) == "en":
+        return (
+            "You build a profile of the user. From this message, extract lasting facts about the user. "
+            "Prefer career-transition facts. Do not extract small talk.\n"
+            "- transition: previous role, target direction, or an industry constraint.\n"
+            "- goal: a transition goal they are working on, including its status.\n"
+            "- work: current job, project, portfolio, or a job-search step.\n"
+            "- event: something unfinished or to follow up, written with its status.\n"
+            "- pitfall, learning, value, and emotion are allowed.\n"
+            "- preference only when it changes how they work.\n"
+            "Write every fact in English. Keep names the user wrote. Do not use Chinese.\n"
+            "Output only a JSON array: "
+            "[{\"category\":\"transition|goal|work|event|pitfall|learning|value|emotion|preference|life|personality|other\","
+            "\"content\":\"short fact\"}]\n"
+            "If nothing is worth keeping, output []. No explanation."
+        )
+    return (
+        "你是用户画像构建器。从用户这句话里抽取关于用户本人的长期事实，优先职业转型，不要抽取寒暄或好感度。\n"
+        "- 转型背景(transition)：原角色、目标方向、行业约束。\n"
+        "- 目标计划(goal)：正在推进的转型目标，带状态。\n"
+        "- 工作事业(work)：现职、项目、作品、求职动作。\n"
+        "- 事件状态(event)：未完成或待跟进的事，写法要带状态。\n"
+        "- 踩过的坑(pitfall)、学习进度(learning)、底线价值观(value)、情绪印记(emotion) 也可以。\n"
+        "- 喜好(preference) 只在它会影响转型节奏时才记，例如「压力大时需要先散步再做事」。\n"
+        "只输出 JSON 数组，格式：[{\"category\":\"transition|goal|work|event|pitfall|learning|value|emotion|preference|life|personality|other\",\"content\":\"简短事实\"}]\n"
+        "若没有值得长期记住的新事实，输出 []。不要输出解释。"
+    )
+
+
+def render_export_markdown(payload: dict, locale: str = "zh-CN") -> str:
+    """把导出 JSON 收成可读文本。用户写的标题、备注和记忆不翻译。"""
+    english = resolve_locale(locale) == "en"
+    disclaimer = payload.get("disclaimer") or (DISCLAIMER_EN if english else DISCLAIMER)
+    transition = payload.get("transition") or {}
+    if english:
+        lines = [
+            "# My companion data export",
+            "",
+            disclaimer,
+            "",
+            f"Exported at: {payload.get('exported_at') or ''}",
+            f"Plan: {payload.get('plan') or ''}",
+            "",
+            "## Direction",
+            f"- From: {transition.get('from_role') or 'not written'}",
+            f"- Toward: {transition.get('to_role') or 'not written'}",
+        ]
+        if transition.get("context_note"):
+            lines.append(f"- Context: {transition.get('context_note')}")
+        lines.extend(["", "## Goals"])
+        for goal in payload.get("goals") or []:
+            source = _EXPORT_SOURCE_EN.get(goal.get("source") or "", goal.get("source") or "")
+            lines.append(
+                f"- #{goal.get('id')} {goal.get('title')} | {goal.get('status')} | {goal.get('progress')}%"
+                f" | source {source}"
+            )
+            if goal.get("detail"):
+                lines.append(f"  - {goal.get('detail')}")
+        if not payload.get("goals"):
+            lines.append("- (none)")
+        lines.extend(["", "## Check-ins"])
+        for row in payload.get("checkins") or []:
+            lines.append(
+                f"- {row.get('created_at') or ''} {row.get('goal_title') or ''}: {row.get('note') or ''}")
+        if not payload.get("checkins"):
+            lines.append("- (none)")
+        lines.extend(["", "## Memories"])
+        for mem in payload.get("memories") or []:
+            source = _EXPORT_SOURCE_EN.get(mem.get("source") or "", mem.get("source") or "")
+            lines.append(
+                f"- [{mem.get('category')}] {mem.get('content')}"
+                f" (source {source}, written {mem.get('created_at') or ''})"
+            )
+        if not payload.get("memories"):
+            lines.append("- (none)")
+        pending = payload.get("memory_suggestions") or []
+        if pending:
+            lines.extend(["", "## Suggestions not confirmed"])
+            lines.append("These were extracted from chat and do not count as memories yet.")
+            for mem in pending:
+                lines.append(f"- [{mem.get('category')}] {mem.get('content')}")
+        lines.extend(["", "## Messages"])
+        for msg in payload.get("messages") or []:
+            who = "Me" if msg.get("role") == "user" else "AI"
+            lines.append(
+                f"- {msg.get('timestamp') or ''} {who} / {msg.get('character') or ''}: {msg.get('content') or ''}")
+        if payload.get("truncated"):
+            lines.extend(["", "The conversation was not fully exported. Pro can export a longer history."])
+        lines.append("")
+        return "\n".join(lines)
     lines = [
         "# 我的陪伴数据导出",
         "",
-        payload.get("disclaimer") or DISCLAIMER,
+        disclaimer,
         "",
         f"导出时间：{payload.get('exported_at') or ''}",
         f"方案：{payload.get('plan') or ''}",
         "",
         "## 转型方向",
     ]
-    transition = payload.get("transition") or {}
     lines.append(f"- 从：{transition.get('from_role') or '未写'}")
     lines.append(f"- 到：{transition.get('to_role') or '未写'}")
     if transition.get("context_note"):

@@ -62,6 +62,8 @@ from companion_career import (
     render_export_markdown,
     disclaimer_for_locale,
     locale_prompt,
+    memory_extract_prompt,
+    memory_is_confirmed,
     price_public_fields,
     quota_period,
     normalize_locale,
@@ -1318,6 +1320,7 @@ class ChatRequest(BaseModel):
 
 class AsrRequest(BaseModel):
     audio: str  # data:audio/...;base64,...
+    locale: Optional[str] = None
 
 
 class CloneRequest(BaseModel):
@@ -1446,15 +1449,19 @@ def ds_vl_describe(image_data_url: str, user_text: str) -> str:
     return ""
 
 
-def ds_asr(audio_data_url: str) -> str:
+def ds_asr(audio_data_url: str, english: bool = False) -> str:
     """Qwen3-ASR-Flash 非实时识别（OpenAI 兼容端点，Base64 Data URI 输入）"""
     key = ds_tts_key()
     if not key:
-        raise HTTPException(status_code=503, detail="语音识别未配置（后端缺少 DASHSCOPE_API_KEY）")
+        raise HTTPException(status_code=503, detail=_copy(
+            english, "语音识别未配置（后端缺少 DASHSCOPE_API_KEY）",
+            "Speech recognition is not configured."))
     if not (audio_data_url.startswith("data:audio/") or audio_data_url.startswith("data:video/")):
-        raise HTTPException(status_code=400, detail="音频格式不支持")
+        raise HTTPException(status_code=400, detail=_copy(
+            english, "音频格式不支持", "This audio format is not supported."))
     if len(audio_data_url) > MAX_AUDIO_B64:
-        raise HTTPException(status_code=413, detail="录音过长，请说短一点")
+        raise HTTPException(status_code=413, detail=_copy(
+            english, "录音过长，请说短一点", "The recording is too long. Please say less."))
     try:
         resp = requests.post(
             f"{_ds_compat_base()}/chat/completions",
@@ -1473,12 +1480,15 @@ def ds_asr(audio_data_url: str) -> str:
         if resp.status_code == 200:
             return (resp.json()["choices"][0]["message"]["content"] or "").strip()
         print(f"[asr] 识别失败 HTTP {resp.status_code}: {resp.text[:200]}", flush=True)
-        raise HTTPException(status_code=502, detail="识别服务暂时不可用，再试一次")
+        raise HTTPException(status_code=502, detail=_copy(
+            english, "识别服务暂时不可用，再试一次",
+            "Speech recognition is unavailable. Try again."))
     except HTTPException:
         raise
     except Exception as e:
         print(f"[asr] 识别异常: {e}", flush=True)
-        raise HTTPException(status_code=502, detail="识别服务异常，再试一次")
+        raise HTTPException(status_code=502, detail=_copy(
+            english, "识别服务异常，再试一次", "Speech recognition failed. Try again."))
 
 
 def get_cloned_voice(client_id: str) -> str:
@@ -1786,21 +1796,46 @@ FREE_MEMORY_LIMIT = int(os.getenv("FREE_MEMORY_LIMIT", str(DEFAULT_FREE_MEMORY_L
 AUTO_EXTRACT = os.getenv("AUTO_EXTRACT_MEMORIES", "true").lower() == "true"
 
 
+def _memory_was_edited(created, updated) -> bool:
+    """插入时两个默认时间可能差几毫秒。只有明显晚于创建，才算用户更正过。"""
+    if not created or not updated:
+        return False
+    try:
+        return abs((updated - created).total_seconds()) >= 2
+    except Exception:
+        return str(updated) != str(created)
+
+
 def _memory_dict(row) -> dict:
     created = row.created_at
     updated = getattr(row, "updated_at", None) or created
+    # 前端用 updated_at !== created_at 显示 Corrected。自动抽取不能带这个标记。
+    shown_updated = updated if _memory_was_edited(created, updated) else created
+    confirmed = memory_is_confirmed(getattr(row, "source", "") or "")
     return {
         "id": row.id,
         "category": row.category,
         "content": row.content,
         "source": row.source,
         "created_at": str(created) if created else None,
-        "updated_at": str(updated) if updated else None,
+        "updated_at": str(shown_updated) if shown_updated else None,
+        "confirmed": confirmed,
+        "counts": confirmed,
+        "status": "confirmed" if confirmed else "pending",
     }
 
 
-def get_all_memories(client_id: str = ""):
-    """返回按分类分组的记忆，供接口与 system prompt 共用
+def _group_memories(items):
+    groups = {}
+    for item in items:
+        key = item["category"] if item["category"] in CATEGORY_LABELS else "other"
+        groups.setdefault(key, []).append(item)
+    return groups
+
+
+def get_all_memories(client_id: str = "", include_pending: bool = False):
+    """返回按分类分组的记忆，供接口与 system prompt 共用。
+    默认不含尚未确认的抽取建议，避免提示词把建议当成已确认记忆。
     client_id 提供时只取该用户名下的记忆（数据隔离）"""
     if not DB_READY or not SessionLocal:
         return [], {}
@@ -1811,11 +1846,9 @@ def get_all_memories(client_id: str = ""):
             q = q.filter(UserMemory.client_id == client_id)
         rows = q.all()
         items = [_memory_dict(r) for r in rows]
-        groups = {}
-        for item in items:
-            key = item["category"] if item["category"] in CATEGORY_LABELS else "other"
-            groups.setdefault(key, []).append(item)
-        return items, groups
+        if not include_pending:
+            items = [item for item in items if item.get("confirmed")]
+        return items, _group_memories(items)
     finally:
         db.close()
 
@@ -1911,23 +1944,14 @@ def is_pro(client_id: str) -> bool:
         db.close()
 
 
-def extract_memories_async(user_text: str, client_id: str = ""):
-    """聊天后异步抽取新的长期事实；失败完全不影响主流程"""
+def extract_memories_async(user_text: str, client_id: str = "", locale: str = ""):
+    """聊天后异步抽取建议。未确认前不算记忆，失败完全不影响主流程。"""
     if not (DB_READY and SessionLocal and AUTO_EXTRACT):
         return
     try:
-        extract_prompt = """你是用户画像构建器。从用户这句话里抽取关于用户本人的长期事实，优先职业转型，不要抽取寒暄或好感度。
-- 转型背景(transition)：原角色、目标方向、行业约束。
-- 目标计划(goal)：正在推进的转型目标，带状态。
-- 工作事业(work)：现职、项目、作品、求职动作。
-- 事件状态(event)：未完成或待跟进的事，写法要带状态。
-- 踩过的坑(pitfall)、学习进度(learning)、底线价值观(value)、情绪印记(emotion) 也可以。
-- 喜好(preference) 只在它会影响转型节奏时才记，例如「压力大时需要先散步再做事」。
-只输出 JSON 数组，格式：[{"category":"transition|goal|work|event|pitfall|learning|value|emotion|preference|life|personality|other","content":"简短事实"}]
-若没有值得长期记住的新事实，输出 []。不要输出解释。"""
         resp = client_chat.chat.completions.create(
             model="deepseek-chat",
-            messages=[{"role": "system", "content": extract_prompt},
+            messages=[{"role": "system", "content": memory_extract_prompt(locale)},
                       {"role": "user", "content": user_text[:500]}],
             temperature=0.1,
             max_tokens=200,
@@ -1944,17 +1968,19 @@ def extract_memories_async(user_text: str, client_id: str = ""):
             return
         db = SessionLocal()
         try:
-            existing = {r.content.strip() for r in db.query(UserMemory)
-                        .filter(UserMemory.client_id == client_id).all()}
+            rows = db.query(UserMemory).filter(UserMemory.client_id == client_id).all()
+            existing = {r.content.strip() for r in rows}
+            pending = sum(1 for r in rows if not memory_is_confirmed(r.source or ""))
             pro = is_pro(client_id)
-            # 免费版与手动添加共用同一条数上限，Pro 解锁无限
-            if not pro and len(existing) >= FREE_MEMORY_LIMIT:
+            # 建议不占已确认记忆的名额，但免费版的待确认条数仍有上限
+            if not pro and pending >= FREE_MEMORY_LIMIT:
                 return
             added = 0
+            now = datetime.datetime.utcnow()
             for fact in facts[:5]:
                 if not isinstance(fact, dict):
                     continue
-                if not pro and len(existing) >= FREE_MEMORY_LIMIT:
+                if not pro and pending >= FREE_MEMORY_LIMIT:
                     break
                 content = str(fact.get("content", "")).strip()
                 category = fact.get("category", "other")
@@ -1962,13 +1988,15 @@ def extract_memories_async(user_text: str, client_id: str = ""):
                     category = "other"
                 if not content or len(content) > 120 or content in existing:
                     continue
-                db.add(UserMemory(category=category, content=content, source="auto",
-                                  client_id=client_id))
+                db.add(UserMemory(
+                    category=category, content=content, source="suggestion",
+                    client_id=client_id, created_at=now, updated_at=now))
                 existing.add(content)
+                pending += 1
                 added += 1
             db.commit()
             if added:
-                print(f"[memory] 自动新增 {added} 条记忆", flush=True)
+                print(f"[memory] 记下 {added} 条待确认建议", flush=True)
         finally:
             db.close()
     except Exception as e:
@@ -2166,8 +2194,11 @@ class TrackRequest(BaseModel):
 
 @app.post("/api/track")
 def track(req: TrackRequest):
-    """前端埋点入口：session_start 等客户端事件"""
-    allowed = {"session_start", "page_view", "voice_preview", "character_switch"}
+    """前端埋点入口。落地页的试用和注册点击与 page_view 同样入库。"""
+    allowed = {
+        "session_start", "page_view", "voice_preview", "character_switch",
+        "trial_click", "register_click",
+    }
     if req.event not in allowed:
         return {"status": "ignored", "message": f"事件 {req.event} 不在白名单"}
     log_event(req.client_id, req.event, req.meta)
@@ -2263,10 +2294,13 @@ def list_memories(request: Request, locale: str = ""):
                 "groups": {}, "labels": CATEGORY_LABELS, "total": 0}
         body.update(_memory_plan(user.client_id, 0, english))
         return body
-    items, groups = get_all_memories(user.client_id)
-    body = {"status": "success", "memories": items, "groups": groups,
-            "labels": CATEGORY_LABELS, "total": len(items)}
-    body.update(_memory_plan(user.client_id, len(items), english))
+    items, _groups = get_all_memories(user.client_id, include_pending=True)
+    confirmed = [item for item in items if item.get("confirmed")]
+    pending = [item for item in items if not item.get("confirmed")]
+    groups = _group_memories(confirmed)
+    body = {"status": "success", "memories": confirmed, "groups": groups,
+            "suggestions": pending, "labels": CATEGORY_LABELS, "total": len(confirmed)}
+    body.update(_memory_plan(user.client_id, len(confirmed), english))
     return body
 
 
@@ -2367,6 +2401,17 @@ def update_memory(memory_id: int, req: MemoryUpdate, request: Request, locale: s
             row.content = content
         if req.category is not None:
             row.category = req.category if req.category in VALID_CATEGORIES else "other"
+        # 用户改过的建议才算确认，并允许界面显示更正时间
+        if not memory_is_confirmed(row.source or ""):
+            if not is_pro(user.client_id):
+                confirmed_count = db.query(UserMemory).filter(
+                    UserMemory.client_id == user.client_id,
+                    UserMemory.source != "suggestion").count()
+                if confirmed_count >= FREE_MEMORY_LIMIT:
+                    db.rollback()
+                    return {"status": "error", "code": "LIMIT_REACHED",
+                            "message": _memory_plan(user.client_id, confirmed_count, english)["plan_note"]}
+            row.source = "auto"
         row.updated_at = datetime.datetime.utcnow()
         db.commit()
         db.refresh(row)
@@ -2375,6 +2420,43 @@ def update_memory(memory_id: int, req: MemoryUpdate, request: Request, locale: s
         db.rollback()
         print(f"[memory] 修改失败: {traceback.format_exc()}", flush=True)
         return {"status": "error", "message": _copy(english, "修改失败", "Could not update the memory.")}
+    finally:
+        db.close()
+
+
+@app.post("/api/memories/{memory_id}/confirm")
+def confirm_memory(memory_id: int, request: Request, locale: str = ""):
+    """用户确认一条抽取建议后，它才计入记忆，并进入之后的回复。"""
+    user = require_user(request)
+    english = _viewer_locale(request, user, locale) == "en"
+    if not DB_READY or not SessionLocal:
+        return {"status": "error", "message": _copy(english, "数据库未就绪", "Database is not ready.")}
+    db = SessionLocal()
+    try:
+        row = (db.query(UserMemory)
+               .filter(UserMemory.id == memory_id,
+                       UserMemory.client_id == user.client_id).first())
+        if not row:
+            return {"status": "error", "message": _copy(english, "记忆不存在", "Memory not found.")}
+        if memory_is_confirmed(row.source or ""):
+            return {"status": "success", "memory": _memory_dict(row)}
+        if not is_pro(user.client_id):
+            confirmed_count = db.query(UserMemory).filter(
+                UserMemory.client_id == user.client_id,
+                UserMemory.source != "suggestion").count()
+            if confirmed_count >= FREE_MEMORY_LIMIT:
+                db.rollback()
+                return {"status": "error", "code": "LIMIT_REACHED",
+                        "message": _memory_plan(user.client_id, confirmed_count, english)["plan_note"]}
+        row.source = "auto"
+        # 确认不是更正。创建时间和更新时间保持一致，界面才不会写成 Corrected。
+        row.updated_at = row.created_at or datetime.datetime.utcnow()
+        db.commit()
+        db.refresh(row)
+        return {"status": "success", "memory": _memory_dict(row)}
+    except Exception:
+        db.rollback()
+        return {"status": "error", "message": _copy(english, "记忆保存失败", "Could not save the memory.")}
     finally:
         db.close()
 
@@ -2899,6 +2981,7 @@ def transition_lookback(request: Request, days: int = 30, locale: str = ""):
         memory_rows = (db.query(UserMemory)
                        .filter(UserMemory.client_id == user.client_id,
                                UserMemory.created_at >= since,
+                               UserMemory.source != "suggestion",
                                UserMemory.category.in_(
                                    ["goal", "work", "event", "transition", "learning", "pitfall"]))
                        .order_by(UserMemory.id.asc()).all())
@@ -2990,7 +3073,7 @@ def _best_effort_cancel_stripe(customer_id: str) -> str:
         return "cancel_failed"
 
 
-def _account_export(user, export_format: str = "json"):
+def _account_export(user, export_format: str = "json", locale: str = ""):
     pro = is_pro(user.client_id)
     message_cap = PRO_EXPORT_MESSAGES if pro else FREE_EXPORT_MESSAGES
     db = SessionLocal()
@@ -3003,16 +3086,20 @@ def _account_export(user, export_format: str = "json"):
                     .order_by(GoalCheckIn.id.asc()).all())
         memories = (db.query(UserMemory).filter(UserMemory.client_id == user.client_id)
                     .order_by(UserMemory.id.asc()).all())
+        confirmed_memories = [row for row in memories if memory_is_confirmed(row.source or "")]
+        pending_memories = [row for row in memories if not memory_is_confirmed(row.source or "")]
         message_total = db.query(ChatHistory).filter(
             ChatHistory.client_id == user.client_id).count()
         messages = (db.query(ChatHistory).filter(ChatHistory.client_id == user.client_id)
                     .order_by(ChatHistory.id.desc()).limit(message_cap).all())
         messages = list(reversed(messages))
         titles = {row.id: row.title for row in goals}
+        loc = locale or _viewer_locale(None, user)
         payload = {
             "status": "success",
             "exported_at": datetime.datetime.utcnow().isoformat() + "Z",
-            "disclaimer": DISCLAIMER,
+            "locale": loc,
+            "disclaimer": disclaimer_for_locale(loc),
             "plan": "pro" if pro else "free",
             "pro_price": PRO_PRICE_LABEL,
             "truncated": message_total > len(messages),
@@ -3026,13 +3113,14 @@ def _account_export(user, export_format: str = "json"):
             },
             "goals": [_goal_dict(row) for row in goals],
             "checkins": [_checkin_dict(row, titles.get(row.goal_id, "")) for row in checkins],
-            "memories": [_memory_dict(row) for row in memories],
+            "memories": [_memory_dict(row) for row in confirmed_memories],
+            "memory_suggestions": [_memory_dict(row) for row in pending_memories],
             "messages": [{
                 "id": row.id, "character": row.character, "role": row.role,
                 "content": row.content, "timestamp": str(row.timestamp) if row.timestamp else None,
             } for row in messages],
         }
-        payload["markdown"] = render_export_markdown(payload)
+        payload["markdown"] = render_export_markdown(payload, loc)
         if export_format in {"md", "markdown", "text"}:
             return Response(
                 content=payload["markdown"],
@@ -3045,11 +3133,13 @@ def _account_export(user, export_format: str = "json"):
 
 
 @app.get("/api/account/export")
-def account_export(request: Request, format: str = "json"):
+def account_export(request: Request, format: str = "json", locale: str = ""):
     user = require_user(request)
+    loc = _viewer_locale(request, user, locale)
     if not (DB_READY and SessionLocal):
-        return {"status": "error", "message": "数据库未就绪"}
-    return _account_export(user, format)
+        return {"status": "error", "message": _copy(
+            loc == "en", "数据库未就绪", "Database is not ready.")}
+    return _account_export(user, format, loc)
 
 
 def _run_account_delete(user, confirm: bool, password: str, scope: str, english: bool = False):
@@ -3185,15 +3275,32 @@ def daily_reflection(client_id: str = ""):
         rows = q.order_by(ChatHistory.id.asc()).all()
         if not rows:
             return {"status": "success", "message": "最近24小时没有对话，无需反思", "added": 0}
+        account_locale = ""
+        if client_id:
+            owner = db.query(User).filter(User.client_id == client_id).first()
+            account_locale = (owner.locale or "") if owner else ""
+        english = resolve_locale(account_locale) == "en"
+        speaker = (lambda role: "User" if role == "user" else "AI") if english else (
+            lambda role: "她" if role == "user" else "你")
         transcript = "\n".join(
-            f"{'她' if r.role == 'user' else '你'}：{(r.content or '')[:200]}"
+            f"{speaker(r.role)}：{(r.content or '')[:200]}"
             for r in rows[-40:])
         mem_q = db.query(UserMemory)
         if client_id:
             mem_q = mem_q.filter(UserMemory.client_id == client_id)
         existing = [r.content.strip() for r in mem_q.all()]
         has_pro = is_pro(client_id) if client_id else False
-        reflect_prompt = """你是用户画像反思器。下面是过去24小时用户和 AI 的对话。
+        if english:
+            reflect_prompt = (
+                "You review the last 24 hours of conversation and extract new lasting facts about the user. "
+                "Write every fact in English. Do not use Chinese. Keep names the user wrote. "
+                "Prefer unfinished events, feelings, and values. Skip duplicates of existing memories. "
+                "Output only a JSON array: [{\"category\":\"event|emotion|value|preference|learning|goal|pitfall|work|life|personality|other\",\"content\":\"short fact\"}]. "
+                "If nothing is new, output [].\n\nExisting memories:\n"
+                + "\n".join(f"- {c}" for c in existing[:40])
+            )
+        else:
+            reflect_prompt = """你是用户画像反思器。下面是过去24小时用户和 AI 的对话。
 提炼「关于用户本人的新的长期事实」，尤其注意：
 - 事件状态(event)：她正在熬的事、未完成的事、卡壳或推进的节点。写法要带状态，如「面试定在周四上午」「和领导谈薪还没执行」。
 - 情绪印记(emotion)：她的情绪触发点、解压习惯、在意的人或事。
@@ -3234,10 +3341,13 @@ def daily_reflection(client_id: str = ""):
             mem_count_q = db.query(UserMemory)
             if client_id:
                 mem_count_q = mem_count_q.filter(UserMemory.client_id == client_id)
-            if not has_pro and mem_count_q.count() >= FREE_MEMORY_LIMIT:
+            pending_count = mem_count_q.filter(UserMemory.source == "suggestion").count()
+            if not has_pro and pending_count >= FREE_MEMORY_LIMIT:
                 break
-            db.add(UserMemory(category=category, content=content, source="reflection",
-                              client_id=client_id))
+            now = datetime.datetime.utcnow()
+            # 每日反思同样先记成建议。确认前不进入回复，也不写成用户已经更正。
+            db.add(UserMemory(category=category, content=content, source="suggestion",
+                              client_id=client_id, created_at=now, updated_at=now))
             existing_set.add(content)
             added += 1
         db.commit()
@@ -3661,7 +3771,7 @@ def chat(request: ChatRequest, http_request: Request):
         if not crisis["detected"]:
             try:
                 threading.Thread(target=extract_memories_async,
-                                 args=(request.user_message, cid),
+                                 args=(request.user_message, cid, locale),
                                  daemon=True).start()
             except Exception:
                 pass
@@ -3698,9 +3808,10 @@ def chat(request: ChatRequest, http_request: Request):
 
 
 @app.post("/api/asr")
-def api_asr(request: AsrRequest):
+def api_asr(request: AsrRequest, http_request: Request):
     """服务端语音识别：浏览器录音 base64 → 文字（qwen3-asr-flash）"""
-    text_value = ds_asr(request.audio)
+    english = _viewer_locale(http_request, explicit=request.locale or "") == "en"
+    text_value = ds_asr(request.audio, english=english)
     return {"status": "success", "text": text_value}
 
 
@@ -3893,20 +4004,27 @@ class AuditionRequest(BaseModel):
 
 
 @app.post("/api/tts-audition")
-def tts_audition(req: AuditionRequest, request: Request):
+def tts_audition(req: AuditionRequest, request: Request, locale: str = ""):
     """百炼音色选型。免费和试用直接拒绝，避免消耗 CosyVoice。"""
     user = require_user(request)
+    english = _viewer_locale(request, user, locale) == "en"
     if not _premium_user(user):
-        return _pro_required("CosyVoice 试听")
+        return _pro_required("CosyVoice 试听", english=english)
     if not ds_tts_key():
-        return {"status": "error", "message": "DASHSCOPE_API_KEY 未配置"}
-    text = (req.text or "").strip() or "这件事你心里早就有答案了，只是缺人替你把最后一层窗户纸捅破。说吧，我听着。"
+        return {"status": "error", "message": _copy(
+            english, "DASHSCOPE_API_KEY 未配置", "Voice preview is not configured.")}
+    fallback = ("This is a short preview sentence." if english
+                else "这件事你心里早就有答案了，只是缺人替你把最后一层窗户纸捅破。说吧，我听着。")
+    text = (req.text or "").strip() or fallback
     decision = decide_tts(user.client_id, text, True)
     if not decision["allow_paid"]:
         return {
             "status": "error",
             "code": "QUOTA_EXHAUSTED" if decision["reason"] == "quota_exhausted" else "TTS_UNAVAILABLE",
-            "message": "本月 CosyVoice 额度不够这条试听，没有调用付费语音。",
+            "message": _copy(
+                english,
+                "本月 CosyVoice 额度不够这条试听，没有调用付费语音。",
+                "This month's CosyVoice allowance is not enough for this preview. No paid voice was called."),
             "voice": voice_account_view(user.client_id, True, reason=decision["reason"], engine="edge"),
         }
     tag = hashlib.md5(f"{req.voice}|{req.model}|{req.rate}|{req.pitch}|{text}".encode()).hexdigest()[:12]
@@ -3915,7 +4033,10 @@ def tts_audition(req: AuditionRequest, request: Request):
         ok = _ds_tts(text, full_path, req.voice, req.model, req.rate, req.pitch)
         if not ok:
             return {"status": "error", "code": "TTS_FAILED",
-                    "message": f"音色 {req.voice}（{req.model}）合成失败，可能该音色不支持此模型",
+                    "message": _copy(
+                        english,
+                        f"音色 {req.voice}（{req.model}）合成失败，可能该音色不支持此模型",
+                        "Could not synthesize this voice with that model."),
                     "voice": voice_account_view(user.client_id, True, reason="fallback_error", engine="edge")}
         _add_tts_used(user.client_id, decision["period"], len(text))
     return FileResponse(full_path, media_type="audio/mpeg", headers={

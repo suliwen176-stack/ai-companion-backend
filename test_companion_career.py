@@ -9,8 +9,11 @@ from companion_career import (
     build_lookback_narrative,
     detect_crisis,
     finalize_assistant_reply,
+    memory_extract_prompt,
+    memory_is_confirmed,
     normalize_goal_proposal,
     ops_secret_ok,
+    render_export_markdown,
     quota_period,
     resources_for_locale,
     select_memories_for_prompt,
@@ -120,6 +123,55 @@ class GoalAndMemoryTests(unittest.TestCase):
         categories = [item["category"] for item in picked]
         self.assertIn("goal", categories)
         self.assertNotIn("preference", categories)
+        pending = {"id": 9, "category": "work", "source": "suggestion",
+                   "content": "One portfolio case is still unfinished."}
+        self.assertEqual(select_memories_for_prompt([pending], "portfolio", "push"), [])
+        self.assertFalse(memory_is_confirmed("suggestion"))
+        self.assertTrue(memory_is_confirmed("auto"))
+        self.assertTrue(memory_is_confirmed("manual"))
+
+    def test_export_markdown_follows_locale_and_keeps_user_text(self):
+        payload = {
+            "exported_at": "2026-12-13T08:00:00Z",
+            "disclaimer": "English disclaimer",
+            "plan": "free",
+            "transition": {"from_role": "零售管理", "to_role": "产品"},
+            "goals": [{"id": 1, "title": "作品集草稿", "status": "active", "progress": 10, "source": "user"}],
+            "checkins": [],
+            "memories": [{"category": "work", "content": "作品集中的一个案例", "source": "manual",
+                          "created_at": "2026-12-13"}],
+            "memory_suggestions": [{"category": "event", "content": "One case is unfinished."}],
+            "messages": [{"role": "user", "character": "girl", "content": "I am stuck on one case.",
+                          "timestamp": "2026-12-13"}],
+        }
+        english = render_export_markdown(payload, "en")
+        self.assertTrue(english.startswith("# My companion data export"))
+        self.assertIn("Exported at:", english)
+        self.assertIn("作品集草稿", english)
+        self.assertIn("零售管理", english)
+        self.assertIn("作品集中的一个案例", english)
+        self.assertIn("Suggestions not confirmed", english)
+        self.assertNotIn("我的陪伴数据导出", english)
+        self.assertNotIn("导出时间", english)
+        self.assertNotIn("来源", english)
+        chinese = render_export_markdown(payload, "zh-CN")
+        self.assertIn("# 我的陪伴数据导出", chinese)
+        self.assertIn("导出时间：", chinese)
+        self.assertIn("方案：", chinese)
+        self.assertIn("转型方向", chinese)
+        self.assertIn("- 从：零售管理", chinese)
+        self.assertIn("- 到：产品", chinese)
+        self.assertIn("来源 user", chinese)
+        self.assertIn("记于", chinese)
+        self.assertIn("作品集草稿", chinese)
+
+    def test_english_extract_prompt_does_not_ask_for_chinese(self):
+        english = memory_extract_prompt("en")
+        self.assertIn("Write every fact in English", english)
+        self.assertNotIn("简短事实", english)
+        chinese = memory_extract_prompt("zh-CN")
+        self.assertIn("简短事实", chinese)
+        self.assertNotIn("Write every fact in English", chinese)
 
     def test_emergency_contact_needs_consent(self):
         refused = validate_emergency_contact("妈妈", "13800138000", False)
