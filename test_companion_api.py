@@ -651,6 +651,60 @@ class CompanionApiTests(unittest.TestCase):
                          "Replies come from an AI, not a person.")
         self.assertIsNone(han.search(chat.json()["compliance"]["ai_disclosure"]))
 
+    def test_english_plan_lookback_and_billing_have_no_chinese(self):
+        han = re.compile(r"[\u4e00-\u9fff]")
+        english_user = self.client.post("/api/auth/register", json={
+            "email": "notes@example.com",
+            "password": "password123",
+            "confirm_adult": True,
+            "locale": "en",
+        })
+        self.assertEqual(english_user.json()["status"], "success", english_user.json())
+        headers = self._auth(english_user.json()["token"])
+        memories = self.client.get("/api/memories", headers=headers).json()
+        self.assertIn("free plan", memories["plan_note"].lower())
+        self.assertIsNone(han.search(memories["plan_note"]))
+        goals = self.client.get("/api/transition", headers=headers).json()
+        self.assertIsNone(han.search(goals["plan_note"]))
+        self.client.put("/api/transition", headers=headers, json={
+            "from_role": "Ops", "to_role": "Data"})
+        self.client.post("/api/goals", headers=headers, json={"title": "Portfolio"})
+        lookback = self.client.get("/api/transition/lookback?days=30", headers=headers).json()
+        self.assertIn("Portfolio", lookback["narrative"])
+        self.assertIn("Ops", lookback["narrative"])
+        self.assertIsNone(han.search(lookback["narrative"]))
+        goal_lines = [item["text"] for item in lookback["timeline"] if item["kind"] == "goal"]
+        self.assertTrue(goal_lines)
+        self.assertIn("Portfolio", goal_lines[0])
+        self.assertIsNone(han.search(goal_lines[0]))
+        wiped = self.client.post("/api/account/delete", headers=headers, json={
+            "confirm": True, "password": "password123", "scope": "data"})
+        self.assertIsNone(han.search(wiped.json()["billing_note"]))
+        self.assertIn("does not stop billing", wiped.json()["billing_note"])
+
+        chinese = self._register(confirm_adult=True)
+        zh_headers = self._auth(chinese.json()["token"])
+        zh_memories = self.client.get("/api/memories", headers=zh_headers).json()
+        self.assertIn("免费版", zh_memories["plan_note"])
+        self.client.post("/api/goals", headers=zh_headers, json={"title": "作品集"})
+        zh_look = self.client.get("/api/transition/lookback?days=30", headers=zh_headers).json()
+        self.assertIn("过去", zh_look["narrative"])
+        self.assertIn("作品集", zh_look["narrative"])
+        self.assertTrue(any(item["text"].startswith("写下目标") for item in zh_look["timeline"]))
+        zh_delete = self.client.post("/api/account/delete", headers=zh_headers, json={
+            "confirm": True, "password": "password123", "scope": "data"})
+        self.assertIn("不会自动停扣", zh_delete.json()["billing_note"])
+
+        voices = self.client.get("/api/characters?locale=en").json()
+        names = [opt["name"] for person in voices["characters"]
+                 for opt in person.get("voice_options") or []]
+        self.assertIn("Gentle", names)
+        self.assertNotIn("治愈", names)
+        voices_zh = self.client.get("/api/characters?locale=zh-CN").json()
+        names_zh = [opt["name"] for person in voices_zh["characters"]
+                    for opt in person.get("voice_options") or []]
+        self.assertIn("治愈", names_zh)
+
     def test_dashscope_base_stays_beijing_until_configured(self):
         previous = os.environ.pop("DASHSCOPE_HTTP_BASE", None)
         try:

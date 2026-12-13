@@ -92,6 +92,14 @@ class GoalAndMemoryTests(unittest.TestCase):
         self.assertIn("运营", text)
         self.assertIn("数据分析", text)
         self.assertIn("4", text)
+        english = build_lookback_narrative(
+            30, {"from_role": "Ops", "to_role": "Data"},
+            [{"title": "Portfolio", "status": "active", "progress": 20}],
+            [], [], 0, locale="en")
+        self.assertIn("Portfolio", english)
+        self.assertIn("Ops", english)
+        self.assertNotIn("过去", english)
+        self.assertNotIn("目标", english)
 
     def test_proposal_does_not_invent_a_write(self):
         item, message = normalize_goal_proposal(

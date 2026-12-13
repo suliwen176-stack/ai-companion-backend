@@ -614,8 +614,9 @@ def _clean_timezone(value: str) -> str:
     return name
 
 
-def _store_contact(user, name: str, phone: str, consent: bool):
-    checked = validate_emergency_contact(name or "", phone or "", bool(consent))
+def _store_contact(user, name: str, phone: str, consent: bool, english: bool = False):
+    checked = validate_emergency_contact(
+        name or "", phone or "", bool(consent), english=english)
     if not checked.get("ok"):
         return checked.get("message") or "紧急联系人没有保存"
     if checked.get("empty"):
@@ -651,6 +652,15 @@ def _client_ip(request: Request) -> str:
 
 def _auth_locale(req) -> str:
     return resolve_locale(getattr(req, "locale", "") or "")
+
+
+def _viewer_locale(request: Request = None, user=None, explicit: str = "") -> str:
+    """请求语言优先，其次账号，再次 Accept-Language。"""
+    account = (getattr(user, "locale", "") or "") if user is not None else ""
+    header = ""
+    if request is not None:
+        header = request.headers.get("accept-language", "") or ""
+    return resolve_locale(explicit or "", header, account)
 
 
 def _identity_error(phone: str, email: str, english: bool) -> str:
@@ -693,7 +703,7 @@ def auth_register(req: AuthRequest):
     if (req.emergency_contact_name or req.emergency_contact_phone):
         checked = validate_emergency_contact(
             req.emergency_contact_name or "", req.emergency_contact_phone or "",
-            bool(req.emergency_contact_consent))
+            bool(req.emergency_contact_consent), english=english)
         if not checked.get("ok"):
             return {"status": "error", "code": "CONTACT_INVALID",
                     "message": checked.get("message")}
@@ -701,7 +711,8 @@ def auth_register(req: AuthRequest):
     try:
         if phone and db.query(User).filter(User.phone == phone).first():
             return {"status": "error", "code": "PHONE_TAKEN",
-                    "message": "该手机号已注册，请直接登录"}
+                    "message": ("This phone number is already registered. Please log in."
+                                if english else "该手机号已注册，请直接登录")}
         if email and db.query(User).filter(User.email == email).first():
             return {"status": "error", "code": "EMAIL_TAKEN",
                     "message": "This email is already registered. Please log in." if english
@@ -717,7 +728,7 @@ def auth_register(req: AuthRequest):
         )
         _store_contact(
             user, req.emergency_contact_name or "", req.emergency_contact_phone or "",
-            bool(req.emergency_contact_consent))
+            bool(req.emergency_contact_consent), english=english)
         db.add(user)
         db.commit()
         db.refresh(user)
@@ -740,7 +751,8 @@ def auth_register(req: AuthRequest):
     except Exception:
         db.rollback()
         print(f"[auth] 注册失败: {traceback.format_exc()}", flush=True)
-        return {"status": "error", "message": "注册失败，请稍后再试"}
+        return {"status": "error", "message": (
+            "Could not register. Try again shortly." if english else "注册失败，请稍后再试")}
     finally:
         db.close()
 
@@ -854,8 +866,10 @@ def auth_me(request: Request):
 def auth_profile(req: ProfileUpdate, request: Request):
     """补记 18+ 确认，或保存/清除紧急联系人。保存联系人必须同意，且不会自动拨打。"""
     user_view = require_user(request)
+    english = _viewer_locale(request, user_view, req.locale or "") == "en"
     if not (DB_READY and SessionLocal):
-        return {"status": "error", "message": "数据库未就绪"}
+        return {"status": "error", "message": (
+            "Database is not ready." if english else "数据库未就绪")}
     db = SessionLocal()
     try:
         user = db.query(User).filter(User.id == user_view.id).first()
@@ -895,6 +909,7 @@ def auth_profile(req: ProfileUpdate, request: Request):
                 req.emergency_contact_name if req.emergency_contact_name is not None else user.emergency_name,
                 req.emergency_contact_phone if req.emergency_contact_phone is not None else user.emergency_phone,
                 bool(req.emergency_contact_consent),
+                english=english,
             )
             if message:
                 db.rollback()
@@ -908,7 +923,8 @@ def auth_profile(req: ProfileUpdate, request: Request):
     except Exception:
         db.rollback()
         print(f"[auth] 资料更新失败: {traceback.format_exc()}", flush=True)
-        return {"status": "error", "message": "资料更新失败"}
+        return {"status": "error", "message": (
+            "Could not update your profile. Try again shortly." if english else "资料更新失败")}
     finally:
         db.close()
 
@@ -1681,11 +1697,16 @@ def _premium_user(user) -> bool:
     return bool(user and is_pro(user.client_id) and not user.is_guest)
 
 
-def _pro_required(feature: str = "声音复刻和 CosyVoice"):
+def _pro_required(feature: str = "声音复刻和 CosyVoice", english: bool = False):
+    if english:
+        message = ("Voice clone and CosyVoice are a Pro (¥39.9 per month) feature. "
+                   "Free and demo accounts use the system voice.")
+    else:
+        message = f"{feature}是 Pro（{PRO_PRICE_LABEL}）功能。免费版和试用只用系统语音。"
     return JSONResponse(status_code=403, content={
         "status": "error",
         "code": "PRO_REQUIRED",
-        "message": f"{feature}是 Pro（{PRO_PRICE_LABEL}）功能。免费版和试用只用系统语音。",
+        "message": message,
         "pro_price": PRO_PRICE_LABEL,
     })
 
@@ -2194,8 +2215,18 @@ def metrics(request: Request, secret: str = ""):
 
 
 # ================= 5. 记忆管理接口 =================
-def _memory_plan(client_id: str, total: int) -> dict:
+def _memory_plan(client_id: str, total: int, english: bool = False) -> dict:
     pro = is_pro(client_id)
+    if english:
+        note = (
+            f"The free plan stores up to {FREE_MEMORY_LIMIT} memories. "
+            "Pro (¥39.9 per month) has no memory cap, a longer goal lookback, and a fuller export."
+        )
+    else:
+        note = (
+            f"免费版最多保存 {FREE_MEMORY_LIMIT} 条记忆。"
+            f"Pro（{PRO_PRICE_LABEL}）不限条数，并包含更长的目标回顾和更完整的数据导出。"
+        )
     return {
         # limit 保持「免费档上限」这个旧字段，避免旧前端把 null 当成 0
         "limit": FREE_MEMORY_LIMIT,
@@ -2204,31 +2235,30 @@ def _memory_plan(client_id: str, total: int) -> dict:
         "usage": total,
         "effective_limit": None if pro else FREE_MEMORY_LIMIT,
         "cap_reached": (not pro) and total >= FREE_MEMORY_LIMIT,
-        "plan_note": (
-            f"免费版最多保存 {FREE_MEMORY_LIMIT} 条记忆。"
-            f"Pro（{PRO_PRICE_LABEL}）不限条数，并包含更长的目标回顾和更完整的数据导出。"
-        ),
+        "plan_note": note,
     }
 
 
 @app.get("/api/memories")
 def list_memories(request: Request):
     user = require_user(request)
+    english = _viewer_locale(request, user) == "en"
     if not DB_READY:
         body = {"status": "error", "message": "数据库未就绪", "memories": [],
                 "groups": {}, "labels": CATEGORY_LABELS, "total": 0}
-        body.update(_memory_plan(user.client_id, 0))
+        body.update(_memory_plan(user.client_id, 0, english))
         return body
     items, groups = get_all_memories(user.client_id)
     body = {"status": "success", "memories": items, "groups": groups,
             "labels": CATEGORY_LABELS, "total": len(items)}
-    body.update(_memory_plan(user.client_id, len(items)))
+    body.update(_memory_plan(user.client_id, len(items), english))
     return body
 
 
 @app.post("/api/memories")
 def add_memory(req: MemoryCreate, request: Request):
     user = require_user(request)
+    english = _viewer_locale(request, user) == "en"
     if not DB_READY or not SessionLocal:
         return {"status": "error", "message": "数据库未就绪，无法保存记忆"}
     content = (req.content or "").strip()
@@ -2250,6 +2280,9 @@ def add_memory(req: MemoryCreate, request: Request):
         if not is_pro(user.client_id) and count >= FREE_MEMORY_LIMIT:
             return {"status": "error", "code": "LIMIT_REACHED",
                     "message": (
+                        f"The free plan stores up to {FREE_MEMORY_LIMIT} memories. "
+                        "Pro (¥39.9 per month) removes that cap and includes a longer goal lookback and a fuller export."
+                        if english else
                         f"免费版最多保存 {FREE_MEMORY_LIMIT} 条记忆。"
                         f"Pro（{PRO_PRICE_LABEL}）不限条数，并包含更长的目标回顾和完整导出。"
                     ),
@@ -2437,19 +2470,27 @@ def _checkin_dict(row, title: str = "") -> dict:
     }
 
 
-def _goal_limits(client_id: str) -> dict:
+def _goal_limits(client_id: str, english: bool = False) -> dict:
     pro = is_pro(client_id)
+    if english:
+        note = (
+            f"The free plan allows {FREE_ACTIVE_GOAL_LIMIT} active goals and a {FREE_LOOKBACK_DAYS}-day lookback. "
+            f"Pro (¥39.9 per month) allows {PRO_ACTIVE_GOAL_LIMIT} active goals, "
+            f"a {PRO_LOOKBACK_DAYS}-day lookback, and a fuller chat export."
+        )
+    else:
+        note = (
+            f"免费版最多 {FREE_ACTIVE_GOAL_LIMIT} 个进行中的目标，回顾 {FREE_LOOKBACK_DAYS} 天。"
+            f"Pro（{PRO_PRICE_LABEL}）最多 {PRO_ACTIVE_GOAL_LIMIT} 个进行中目标，"
+            f"回顾 {PRO_LOOKBACK_DAYS} 天，并导出更完整的对话。"
+        )
     return {
         "is_pro": pro,
         "active_goal_limit": PRO_ACTIVE_GOAL_LIMIT if pro else FREE_ACTIVE_GOAL_LIMIT,
         "free_active_goal_limit": FREE_ACTIVE_GOAL_LIMIT,
         "pro_active_goal_limit": PRO_ACTIVE_GOAL_LIMIT,
         "pro_price": PRO_PRICE_LABEL,
-        "plan_note": (
-            f"免费版最多 {FREE_ACTIVE_GOAL_LIMIT} 个进行中的目标，回顾 {FREE_LOOKBACK_DAYS} 天。"
-            f"Pro（{PRO_PRICE_LABEL}）最多 {PRO_ACTIVE_GOAL_LIMIT} 个进行中目标，"
-            f"回顾 {PRO_LOOKBACK_DAYS} 天，并导出更完整的对话。"
-        ),
+        "plan_note": note,
     }
 
 
@@ -2512,6 +2553,7 @@ def product_info(request: Request, locale: str = ""):
 @app.get("/api/transition")
 def get_transition(request: Request):
     user = require_user(request)
+    english = _viewer_locale(request, user) == "en"
     if not (DB_READY and SessionLocal):
         return {"status": "error", "message": "数据库未就绪", "transition": {}, "goals": []}
     db = SessionLocal()
@@ -2536,7 +2578,7 @@ def get_transition(request: Request):
             payload_goals.append(_goal_dict(
                 goal, [_checkin_dict(row, goal.title) for row in reversed(checkins)]))
         body = {"status": "success", "transition": transition, "goals": payload_goals}
-        body.update(_goal_limits(user.client_id))
+        body.update(_goal_limits(user.client_id, english))
         return body
     finally:
         db.close()
@@ -2578,6 +2620,7 @@ def put_transition(req: TransitionUpdate, request: Request):
 @app.post("/api/goals")
 def create_goal(req: GoalCreate, request: Request):
     user = require_user(request)
+    english = _viewer_locale(request, user) == "en"
     title = _clip_text(req.title, 80)
     if not title:
         return {"status": "error", "message": "目标标题不能为空"}
@@ -2591,10 +2634,10 @@ def create_goal(req: GoalCreate, request: Request):
             active = db.query(CareerGoal).filter(
                 CareerGoal.client_id == user.client_id,
                 CareerGoal.status == "active").count()
-            limit = _goal_limits(user.client_id)["active_goal_limit"]
+            limit = _goal_limits(user.client_id, english)["active_goal_limit"]
             if active >= limit:
                 return {"status": "error", "code": "GOAL_LIMIT",
-                        "message": _goal_limits(user.client_id)["plan_note"],
+                        "message": _goal_limits(user.client_id, english)["plan_note"],
                         "limit": limit}
         now = datetime.datetime.utcnow()
         row = CareerGoal(
@@ -2617,6 +2660,7 @@ def create_goal(req: GoalCreate, request: Request):
 def patch_goal(goal_id: int, req: GoalPatch, request: Request):
     """用户直接改正目标。这是纠正模型或自己记错时的入口。"""
     user = require_user(request)
+    english = _viewer_locale(request, user) == "en"
     if not (DB_READY and SessionLocal):
         return {"status": "error", "message": "数据库未就绪"}
     db = SessionLocal()
@@ -2638,10 +2682,10 @@ def patch_goal(goal_id: int, req: GoalPatch, request: Request):
                 active = db.query(CareerGoal).filter(
                     CareerGoal.client_id == user.client_id,
                     CareerGoal.status == "active").count()
-                limit = _goal_limits(user.client_id)["active_goal_limit"]
+                limit = _goal_limits(user.client_id, english)["active_goal_limit"]
                 if active >= limit:
                     return {"status": "error", "code": "GOAL_LIMIT",
-                            "message": _goal_limits(user.client_id)["plan_note"]}
+                            "message": _goal_limits(user.client_id, english)["plan_note"]}
             row.status = req.status
         if req.progress is not None:
             row.progress = max(0, min(100, int(req.progress)))
@@ -2717,6 +2761,7 @@ def add_checkin(goal_id: int, req: CheckInCreate, request: Request):
 def apply_goal_proposal(req: ProposalApply, request: Request):
     """用户确认或改正一条模型建议后，才写入目标。"""
     user = require_user(request)
+    english = _viewer_locale(request, user) == "en"
     proposal, _msg = normalize_goal_proposal({
         "action": req.action, "goal_id": req.goal_id, "title": req.title,
         "progress": req.progress, "note": req.note,
@@ -2732,10 +2777,10 @@ def apply_goal_proposal(req: ProposalApply, request: Request):
             active = db.query(CareerGoal).filter(
                 CareerGoal.client_id == user.client_id,
                 CareerGoal.status == "active").count()
-            limit = _goal_limits(user.client_id)["active_goal_limit"]
+            limit = _goal_limits(user.client_id, english)["active_goal_limit"]
             if active >= limit:
                 return {"status": "error", "code": "GOAL_LIMIT",
-                        "message": _goal_limits(user.client_id)["plan_note"]}
+                        "message": _goal_limits(user.client_id, english)["plan_note"]}
             goal = CareerGoal(
                 client_id=user.client_id, title=proposal["title"],
                 detail=_clip_text(proposal["note"], 500), status="active",
@@ -2774,9 +2819,11 @@ def apply_goal_proposal(req: ProposalApply, request: Request):
 
 
 @app.get("/api/transition/lookback")
-def transition_lookback(request: Request, days: int = 30):
+def transition_lookback(request: Request, days: int = 30, locale: str = ""):
     """用目标、进展、记忆和对话条数拼一段回顾，不写空泛口号。"""
     user = require_user(request)
+    loc = _viewer_locale(request, user, locale)
+    english = loc == "en"
     if not (DB_READY and SessionLocal):
         return {"status": "error", "message": "数据库未就绪"}
     pro = is_pro(user.client_id)
@@ -2837,20 +2884,24 @@ def transition_lookback(request: Request, days: int = 30):
         memory_payload = [_memory_dict(row) for row in memory_rows]
         narrative = build_lookback_narrative(
             used_days, profile, goal_payload, checkin_payload,
-            [row.content for row in memory_rows], message_count,
+            [row.content for row in memory_rows], message_count, locale=loc,
         )
         timeline = []
         for row in window_goals:
             timeline.append({
                 "at": str(row.created_at) if row.created_at else None,
                 "kind": "goal",
-                "text": f"写下目标「{row.title}」",
+                "text": (f"Wrote the goal \"{row.title}\"" if english
+                         else f"写下目标「{row.title}」"),
             })
         for row in checkin_rows:
             timeline.append({
                 "at": str(row.created_at) if row.created_at else None,
                 "kind": "checkin",
-                "text": f"{titles.get(row.goal_id, '目标')}：{row.note or ''}",
+                "text": (
+                    f"{titles.get(row.goal_id, 'Goal')}: {row.note or ''}" if english
+                    else f"{titles.get(row.goal_id, '目标')}：{row.note or ''}"
+                ),
             })
         for row in memory_rows:
             timeline.append({
@@ -2873,7 +2924,7 @@ def transition_lookback(request: Request, days: int = 30):
             "quotes": quotes,
             "timeline": timeline,
             "narrative": narrative,
-            "plan_note": _goal_limits(user.client_id)["plan_note"],
+            "plan_note": _goal_limits(user.client_id, english)["plan_note"],
         }
     finally:
         db.close()
@@ -2962,7 +3013,7 @@ def account_export(request: Request, format: str = "json"):
     return _account_export(user, format)
 
 
-def _run_account_delete(user, confirm: bool, password: str, scope: str):
+def _run_account_delete(user, confirm: bool, password: str, scope: str, english: bool = False):
     if not confirm:
         return {"status": "error", "code": "CONFIRM_REQUIRED",
                 "message": "请传 confirm=true。删除前可以先导出。"}
@@ -2997,6 +3048,10 @@ def _run_account_delete(user, confirm: bool, password: str, scope: str):
             "account_removed": account_removed,
             "stripe_subscription": billing,
             "billing_note": (
+                "The listed price is still ¥39.9 per month. "
+                "A Stripe cancellation was requested only when stripe_subscription is cancel_requested. "
+                "Otherwise cancel it yourself in the Stripe customer portal. Deleting data does not stop billing."
+                if english else
                 f"订阅金额仍是 {PRO_PRICE_LABEL}。"
                 "只有 stripe_subscription 为 cancel_requested 时，才表示已向 Stripe 提出取消。"
                 "否则请到 Stripe 客户门户自己取消，删除数据不会自动停扣。"
@@ -3006,7 +3061,8 @@ def _run_account_delete(user, confirm: bool, password: str, scope: str):
     except Exception:
         db.rollback()
         print(f"[account] 删除失败: {traceback.format_exc()}", flush=True)
-        return {"status": "error", "message": "删除失败，请稍后再试"}
+        return {"status": "error", "message": (
+            "Could not delete. Try again shortly." if english else "删除失败，请稍后再试")}
     finally:
         db.close()
 
@@ -3014,19 +3070,22 @@ def _run_account_delete(user, confirm: bool, password: str, scope: str):
 @app.post("/api/account/delete")
 def account_delete(req: AccountDelete, request: Request):
     user = require_user(request)
-    return _run_account_delete(user, req.confirm, req.password, req.scope)
+    english = _viewer_locale(request, user) == "en"
+    return _run_account_delete(user, req.confirm, req.password, req.scope, english)
 
 
 @app.delete("/api/account/data")
 def account_delete_data(request: Request, confirm: bool = False, password: str = ""):
     user = require_user(request)
-    return _run_account_delete(user, confirm, password, "data")
+    english = _viewer_locale(request, user) == "en"
+    return _run_account_delete(user, confirm, password, "data", english)
 
 
 @app.delete("/api/account")
 def account_delete_all(request: Request, confirm: bool = False, password: str = ""):
     user = require_user(request)
-    return _run_account_delete(user, confirm, password, "account")
+    english = _viewer_locale(request, user) == "en"
+    return _run_account_delete(user, confirm, password, "account", english)
 
 
 # ================= 6. 主动陪伴：每日早安 =================
@@ -3597,16 +3656,22 @@ def api_asr(request: AsrRequest):
 def api_voice_clone(request: CloneRequest, http_request: Request):
     """声音复刻仅 Pro。免费和试用不会向百炼创建音色。"""
     user = require_user(http_request)
+    english = _viewer_locale(http_request, user) == "en"
     if not _premium_user(user):
-        return _pro_required("声音复刻和 CosyVoice")
+        return _pro_required("声音复刻和 CosyVoice", english=english)
     cid = user.client_id
     key = ds_tts_key()
     if not key:
-        raise HTTPException(status_code=503, detail="声音复刻未配置（缺少 DASHSCOPE_API_KEY）")
+        raise HTTPException(status_code=503, detail=(
+            "Voice clone is not configured." if english
+            else "声音复刻未配置（缺少 DASHSCOPE_API_KEY）"))
     if not request.audio.startswith("data:audio/"):
-        raise HTTPException(status_code=400, detail="音频格式不支持")
+        raise HTTPException(status_code=400, detail=(
+            "This audio format is not supported." if english else "音频格式不支持"))
     if len(request.audio) > 14_000_000:
-        raise HTTPException(status_code=413, detail="录音太大，请控制在 30 秒内")
+        raise HTTPException(status_code=413, detail=(
+            "The recording is too large. Keep it under 30 seconds." if english
+            else "录音太大，请控制在 30 秒内"))
     workspace = (os.getenv("DASHSCOPE_WORKSPACE_ID") or "").strip()
     custom_base = (os.getenv("DASHSCOPE_HTTP_BASE") or "").strip()
     if workspace and not custom_base:
@@ -3624,8 +3689,9 @@ def api_voice_clone(request: CloneRequest, http_request: Request):
             timeout=120)
         if r.status_code != 200:
             print(f"[clone] 创建失败 HTTP {r.status_code}: {r.text[:300]}", flush=True)
-            raise HTTPException(status_code=502,
-                detail="复刻创建失败：请检查录音质量（需 ≥10 秒连续清晰人声，安静环境）")
+            raise HTTPException(status_code=502, detail=(
+                "Could not create the voice. Use at least 10 seconds of clear speech in a quiet room."
+                if english else "复刻创建失败：请检查录音质量（需 ≥10 秒连续清晰人声，安静环境）"))
         voice_id = r.json()["output"]["voice_id"]
         status = ""
         for _ in range(30):
@@ -3639,15 +3705,18 @@ def api_voice_clone(request: CloneRequest, http_request: Request):
             if status == "OK":
                 break
             if status not in ("", "DEPLOYING"):
-                raise HTTPException(status_code=502,
-                    detail=f"复刻失败（{status}），请换一段更安静的录音再试")
+                raise HTTPException(status_code=502, detail=(
+                    f"Voice clone failed ({status}). Try a quieter recording."
+                    if english else f"复刻失败（{status}），请换一段更安静的录音再试"))
         if status != "OK":
-            raise HTTPException(status_code=504, detail="复刻超时，请稍后重试")
+            raise HTTPException(status_code=504, detail=(
+                "Voice clone timed out. Try again later." if english else "复刻超时，请稍后重试"))
     except HTTPException:
         raise
     except Exception as e:
         print(f"[clone] 异常: {e}", flush=True)
-        raise HTTPException(status_code=502, detail="复刻服务异常，请稍后再试")
+        raise HTTPException(status_code=502, detail=(
+            "Voice clone is unavailable. Try again later." if english else "复刻服务异常，请稍后再试"))
     if DB_READY and SessionLocal:
         db = SessionLocal()
         try:
@@ -3657,7 +3726,7 @@ def api_voice_clone(request: CloneRequest, http_request: Request):
         finally:
             db.close()
     return {"status": "success", "voice_id": voice_id,
-            "message": "你的声音已经准备好了，可以开始讲故事了"}
+            "message": ("Your voice is ready." if english else "你的声音已经准备好了，可以开始讲故事了")}
 
 
 # ================= 9. 音频文件 =================
@@ -3671,13 +3740,29 @@ def get_audio(filename: str):
 
 
 # ================= 10. 角色系统 =================
+_VOICE_OPTION_EN = {"治愈": "Gentle", "风情": "Vivid", "沉稳": "Steady", "强势": "Firm"}
+
+
 @app.get("/api/characters")
-def list_characters():
-    return {"status": "success", "characters": [
-        {"id": cid, "name": c["name"], "tagline": c["tagline"], "avatar": c["avatar"],
-         **({"voice_options": c["voice_options"]} if c.get("voice_options") else {})}
-        for cid, c in CHARACTERS.items()
-    ]}
+def list_characters(request: Request, locale: str = ""):
+    user = None
+    if (request.headers.get("Authorization") or "").startswith("Bearer "):
+        user = require_user(request)
+    english = _viewer_locale(request, user, locale) == "en"
+    characters = []
+    for cid, config in CHARACTERS.items():
+        item = {"id": cid, "name": config["name"], "tagline": config["tagline"],
+                "avatar": config["avatar"]}
+        if config.get("voice_options"):
+            options = []
+            for option in config["voice_options"]:
+                copied = dict(option)
+                if english:
+                    copied["name"] = _VOICE_OPTION_EN.get(copied.get("name"), copied.get("name"))
+                options.append(copied)
+            item["voice_options"] = options
+        characters.append(item)
+    return {"status": "success", "characters": characters}
 
 
 def _preview_user(request: Request):
@@ -3694,16 +3779,19 @@ def voice_preview(char_id: str, request: Request, variant: str = "main", client_
     if not config:
         return {"status": "error", "message": "角色不存在"}
     user = _preview_user(request)
+    english = _viewer_locale(request, user) == "en"
     premium = _premium_user(user) if user else False
     owner_id = user.client_id if user else ""
     key_fp = hashlib.md5((ds_tts_key() + "|" + sf_tts_key() + "|v4-voice-plan").encode()).hexdigest()[:8]
     voice_override = None
     if variant == "clone":
         if not premium:
-            return _pro_required("复刻音色试听")
+            return _pro_required("复刻音色试听", english=english)
         voice_override = get_cloned_voice(owner_id)
         if not voice_override:
-            return {"status": "error", "message": "还没有你的复刻音色，先去录一段"}
+            return {"status": "error", "message": (
+                "You do not have a cloned voice yet. Record one first."
+                if english else "还没有你的复刻音色，先去录一段")}
         vtag = "clone"
     else:
         vtag = variant if variant in ("main", "alt") else "main"

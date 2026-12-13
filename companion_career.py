@@ -553,11 +553,54 @@ def format_goals_block(profile: dict, goals: list) -> str:
 
 
 def build_lookback_narrative(days: int, profile: dict, goals: list,
-                             checkins: list, memories: list, message_count: int) -> str:
-    """用真实记录拼回顾。没有数据时直说没有足迹，不写鸡汤口号。"""
+                             checkins: list, memories: list, message_count: int,
+                             locale: str = "zh-CN") -> str:
+    """用真实记录拼回顾。用户写的标题、备注和记忆不翻译。"""
     profile = profile or {}
     origin = (profile.get("from_role") or "").strip()
     target = (profile.get("to_role") or "").strip()
+    english = resolve_locale(locale) == "en"
+    if english:
+        parts = [f"These are the records from the last {int(days)} days. "]
+        if origin or target:
+            parts.append(
+                f"Direction: from \"{origin or 'not written'}\" toward \"{target or 'not written'}\". ")
+        else:
+            parts.append("No direction has been written. ")
+        if not goals and not checkins and not memories and not message_count:
+            parts.append(
+                "There are no goals, check-ins, related memories, or messages in this window, "
+                "so there is no trail to look back on.")
+            return "".join(parts)
+        if goals:
+            bits = []
+            for goal in goals:
+                title = goal.get("title") or "Untitled goal"
+                status = goal.get("status") or "active"
+                progress = goal.get("progress")
+                prog = f"{progress}%" if isinstance(progress, int) else "progress not set"
+                bits.append(f"\"{title}\" ({status}, {prog})")
+            parts.append("Goals: " + "; ".join(bits) + ". ")
+        else:
+            parts.append("No goals in this window. ")
+        if checkins:
+            notes = []
+            for row in checkins[:8]:
+                note = (row.get("note") or "").strip()
+                title = row.get("goal_title") or ""
+                if note:
+                    prefix = f"{title}: " if title else ""
+                    notes.append(prefix + note[:80])
+            if notes:
+                parts.append("Check-ins you wrote: " + "; ".join(notes) + ". ")
+        else:
+            parts.append("No check-in notes. ")
+        if memories:
+            parts.append("Related memories: " + "; ".join(str(m)[:80] for m in memories[:8]) + ". ")
+        else:
+            parts.append("No goal, work, or event memories in this window. ")
+        parts.append(f"You sent about {int(message_count)} messages in these {int(days)} days.")
+        return "".join(parts)
     parts = [f"过去 {int(days)} 天，能对上的记录是这些。"]
     if origin or target:
         parts.append(f"转型方向：从「{origin or '未写'}」走向「{target or '未写'}」。")
@@ -655,7 +698,8 @@ def select_memories_for_prompt(items: list, user_message: str = "",
 
 
 def validate_emergency_contact(name: str = "", phone: str = "",
-                               consent: bool = False, clear: bool = False) -> dict:
+                               consent: bool = False, clear: bool = False,
+                               english: bool = False) -> dict:
     if clear:
         return {"ok": True, "clear": True}
     name = (name or "").strip()
@@ -663,11 +707,17 @@ def validate_emergency_contact(name: str = "", phone: str = "",
     if not name and not phone:
         return {"ok": True, "empty": True}
     if len(name) > 40:
-        return {"ok": False, "message": "紧急联系人姓名请控制在 40 字以内"}
+        return {"ok": False, "message": (
+            "Keep the contact name within 40 characters." if english
+            else "紧急联系人姓名请控制在 40 字以内")}
     if phone and not re.match(r"^[0-9+\-()（）\s]{5,20}$", phone):
-        return {"ok": False, "message": "紧急联系人请留一个可拨打的号码"}
+        return {"ok": False, "message": (
+            "Enter a phone number that can be dialed." if english
+            else "紧急联系人请留一个可拨打的号码")}
     if not consent:
-        return {"ok": False, "message": "保存紧急联系人需要你的明确同意。应用不会自动联系对方。"}
+        return {"ok": False, "message": (
+            "Saving an emergency contact needs your explicit consent. The app will not contact them."
+            if english else "保存紧急联系人需要你的明确同意。应用不会自动联系对方。")}
     return {"ok": True, "name": name[:40], "phone": phone[:20], "consent": True}
 
 
