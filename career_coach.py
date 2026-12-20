@@ -1355,6 +1355,97 @@ def apply_model_classification(question: str, raw: str) -> str:
     return ""
 
 
+_GENERIC_COMPANY_TALK = re.compile(
+    r"目前|所在|面临|需要|涉及|计划|取决于|争取|对应|什么|以及|是否|"
+    r"岗位|离职|从事|转岗|机会|城市|可能|分别|至今|但|若|先|与|在|及|的|原|你"
+)
+_GENERIC_COMPANY_STEMS = {"科技", "网络", "咨询", "金融", "贸易", "建筑", "原", "本", "该", "贵"}
+
+
+def _named_employers(text: str) -> list:
+    """只抽出真正的公司名。普通说法里的「公司」不算雇主。"""
+    names = []
+    for match in re.finditer(r"([\u4e00-\u9fffA-Za-z0-9]{1,16})公司", text or ""):
+        prefix = match.group(1)
+        placeholder = re.search(r"(某[\u4e00-\u9fff]{1,12})$", prefix)
+        if placeholder:
+            names.append(placeholder.group(1) + "公司")
+            continue
+        trimmed = re.sub(
+            r"^.*(?:目前|所在|面临|需要|涉及|计划|取决于|争取|对应|什么|以及|是否|但|若|先|与|在|及|的|原|你)",
+            "",
+            prefix,
+        )
+        trimmed = re.sub(r"^(?:可以|应该|建议|去|到|加入|进入|应聘|面试)+", "", trimmed)
+        if not trimmed or len(trimmed) < 2 or trimmed in _GENERIC_COMPANY_STEMS:
+            continue
+        if _GENERIC_COMPANY_TALK.search(trimmed):
+            continue
+        names.append(trimmed + "公司")
+    for match in re.finditer(r"([\u4e00-\u9fff]{2,16}有限公司)", text or ""):
+        names.append(match.group(1))
+    for match in re.finditer(
+        r"\b([A-Z][A-Za-z0-9&.\-]+(?:\s+[A-Z][A-Za-z0-9&.\-]+){0,3}\s+(?:Inc|Corp|Ltd|LLC|Company))\b",
+        text or "",
+    ):
+        names.append(match.group(1))
+    # 同一公司名只核对一次
+    unique = []
+    for name in names:
+        if name not in unique:
+            unique.append(name)
+    return unique
+
+
+def _employer_in_evidence(name: str, source: str) -> bool:
+    if not name:
+        return True
+    if name in source:
+        return True
+    stem = name[:-2] if name.endswith("公司") else name
+    return bool(stem) and stem in source
+
+
+def _fabricated_open_role_count(blob: str) -> bool:
+    """只拒绝把在招岗位数量说成事实。让用户列出自己投过的岗位不算。"""
+    text = blob or ""
+    if re.search(r"\d+\s*(?:job openings|open roles)", text, re.I):
+        if not re.search(r"applied|list|review|you applied", text, re.I):
+            return True
+    for match in re.finditer(r"\d+\s*(?:个岗位|个职位)", text):
+        window = text[max(0, match.start() - 20):min(len(text), match.end() + 16)]
+        if re.search(r"列出|写下|回顾|整理|投递|投了|申请过|你投|你申请|最近投", window):
+            continue
+        if re.search(r"市场|在招|招聘|开放|空缺|共有|目前有|现在有|有\s*\d+", window):
+            return True
+    return False
+
+
+def parse_interview_question(raw: str) -> str:
+    """从面试出题结果里取出 question。允许代码块、前后说明、多余字段，以及被截断的 JSON。"""
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", (raw or "").strip()).strip()
+    data = None
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        start = text.find("{")
+        end = text.rfind("}")
+        if start >= 0 and end > start:
+            try:
+                data = json.loads(text[start:end + 1])
+            except json.JSONDecodeError:
+                data = None
+    if isinstance(data, dict) and str(data.get("question") or "").strip():
+        return str(data.get("question")).strip()
+    match = re.search(r'"question"\s*:\s*"((?:\\.|[^"\\])*)"', text)
+    if not match:
+        return ""
+    try:
+        return json.loads('"' + match.group(1) + '"').strip()
+    except json.JSONDecodeError:
+        return match.group(1).strip()
+
+
 def apply_model_coaching(result: dict, raw: str, evidence: str, locale: str = "zh-CN") -> dict:
     """模型结果能核对时采用。编造或格式不对时保持有限核对。"""
     english = _english(locale)
@@ -1388,13 +1479,13 @@ def apply_model_coaching(result: dict, raw: str, evidence: str, locale: str = "z
     source = evidence or ""
     if result.get("search") != "available" and re.search(r"搜索到|已经搜索|search results|I searched", blob, re.I):
         return result
-    if re.search(r"\d+\s*(个岗位|个职位|job openings|open roles)", blob, re.I):
+    if _fabricated_open_role_count(blob):
         return result
     for number in re.findall(r"\d+(?:\.\d+)?\s*(?:万|元|k|K)", blob):
         if number not in source:
             return result
-    for company in re.findall(r"[\u4e00-\u9fff]{2,16}公司", blob):
-        if company not in source:
+    for company in _named_employers(blob):
+        if not _employer_in_evidence(company, source):
             return result
     updated = dict(result)
     updated["known"] = [str(item) for item in known]

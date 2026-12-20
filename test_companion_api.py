@@ -1478,6 +1478,65 @@ class CompanionApiTests(unittest.TestCase):
         self.assertEqual(continued["next_step"], "今晚改一条经历")
         self.assertIsNone(continued["comparison"])
 
+        coach_calls = {"n": 0}
+
+        def _retry_then_keep(**kwargs):
+            system = kwargs["messages"][0]["content"]
+            if "给这个职业问题分类" in system or "Classify" in system:
+                return _reply_raw('{"problem_type":"workplace"}')
+            if "比较简历和职位描述" in system or "Compare the resume" in system:
+                return _reply_raw(json.dumps({
+                    "shared": [{"item": "Excel", "resume_quote": "Excel", "jd_quote": "Excel"}],
+                    "missing_from_resume": [{"item": "SQL", "jd_quote": "SQL"}],
+                    "only_in_resume": [{"item": "预算", "resume_quote": "预算"}],
+                }, ensure_ascii=False))
+            coach_calls["n"] += 1
+            if coach_calls["n"] == 1:
+                return _reply_raw('{"known":["先看记录"],"missing":[],"options":[],"next_step":""}')
+            payload = {
+                "problem_type": "workplace",
+                "known": ["已记录方向是财务到企业数字化"],
+                "missing": ["还没写领导要看的证据"],
+                "options": [{"option": "先写一页绩效说明", "tradeoff": "对方仍可能不认同"}],
+                "next_step": "今晚写一页绩效说明",
+                "clarifying_question": "",
+            }
+            return _reply_raw(json.dumps(payload, ensure_ascii=False))
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_retry_then_keep):
+            retried = self.client.post("/api/career/analyze", headers=headers, json={
+                "question": "领导不认可我的成绩，怎么沟通",
+            }).json()
+        self.assertEqual(coach_calls["n"], 2)
+        self.assertEqual(retried["advice_source"], "model")
+        self.assertEqual(retried["next_step"], "今晚写一页绩效说明")
+        self.assertEqual(retried["comparison"]["shared"], ["Excel"])
+
+        def _always_bad_coach(**kwargs):
+            system = kwargs["messages"][0]["content"]
+            if "给这个职业问题分类" in system or "Classify" in system:
+                return _reply_raw('{"problem_type":"layoff"}')
+            if "比较简历和职位描述" in system or "Compare the resume" in system:
+                return _reply_raw(json.dumps({
+                    "shared": [{"item": "Excel", "resume_quote": "Excel", "jd_quote": "Excel"}],
+                    "missing_from_resume": [{"item": "SQL", "jd_quote": "SQL"}],
+                    "only_in_resume": [{"item": "预算", "resume_quote": "预算"}],
+                }, ensure_ascii=False))
+            return _reply_raw(
+                '{"known":["可以去华为公司试试"],"missing":[],'
+                '"options":[{"option":"去谈","tradeoff":"快"}],'
+                '"next_step":"按市场平均年薪 80 万去要价"}'
+            )
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_always_bad_coach):
+            kept = self.client.post("/api/career/analyze", headers=headers, json={
+                "question": "公司让我签竞业协议，我该签吗",
+            }).json()
+        self.assertEqual(kept["advice_source"], "unavailable")
+        self.assertEqual(kept["problem_type"], "layoff")
+        self.assertEqual(kept["comparison"]["shared"], ["Excel"])
+        self.assertEqual(kept["options"], [])
+
         interview_prompts = []
 
         def _interview(**kwargs):
@@ -1490,7 +1549,10 @@ class CompanionApiTests(unittest.TestCase):
                     '"missing":"没有写结果","relevance":"maybe","next_step":"补上结果再答一次"}'
                     "\n```"
                 )
-            return _reply_raw('```json\n{"question":"请用一件真事说明你如何核对工时。"}\n```')
+            return _reply_raw(
+                'Sure.\n```json\n{"question":"请用一件真事说明你如何核对工时。",'
+                '"answer":"示范回答","documents":[]}\n```'
+            )
 
         with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_interview):
             started = self.client.post("/api/career/interview", headers=headers, json={
@@ -1510,6 +1572,21 @@ class CompanionApiTests(unittest.TestCase):
         self.assertEqual(answered["present"], ["动作", "结果"])
         self.assertEqual(answered["missing"], [])
         self.assertEqual(answered["relevance"], "unchecked")
+
+        def _truncated_english(**kwargs):
+            self.assertGreaterEqual(kwargs.get("max_tokens") or 0, 400)
+            self.assertIn('Return only JSON {"question"', kwargs["messages"][0]["content"])
+            return _reply_raw(
+                '{"question":"Tell me about a time you checked a budget.",'
+                '"sample_answer":"I once'
+            )
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_truncated_english):
+            english_start = self.client.post("/api/career/interview", headers=headers, json={
+                "action": "start", "role": "finance", "locale": "en"}).json()
+        self.assertEqual(english_start["advice_source"], "model")
+        self.assertEqual(english_start["question"], "Tell me about a time you checked a budget.")
+        self.assertIn("not a prediction", english_start["note"])
 
         with patch.object(chat_backend.client_chat.chat.completions, "create",
                           side_effect=RuntimeError("model mocked off")):

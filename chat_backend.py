@@ -41,6 +41,7 @@ from career_coach import (
     interview_question,
     is_career_question,
     lookback_analysis,
+    parse_interview_question,
 )
 from companion_career import (
     ai_disclosure_for_locale,
@@ -3175,22 +3176,36 @@ def _career_desk_result(client_id: str, question: str, locale: str) -> dict:
                 print(f"[career] 材料对比不可用: {type(exc).__name__}", flush=True)
                 comparison = None
             result["comparison"] = comparison
-        response = client_chat.chat.completions.create(
-            model="deepseek-chat",
-            messages=[
-                {"role": "system", "content": coaching_prompt(result, question, locale, documents)},
-                {"role": "user", "content": question or ""},
-            ],
-            temperature=0.2,
-            max_tokens=700,
-        )
-        coached = apply_model_coaching(
-            result, (response.choices[0].message.content or "").strip(), evidence, locale)
+        def _coach_once():
+            response = client_chat.chat.completions.create(
+                model="deepseek-chat",
+                messages=[
+                    {"role": "system", "content": coaching_prompt(result, question, locale, documents)},
+                    {"role": "user", "content": question or ""},
+                ],
+                temperature=0.2,
+                max_tokens=700,
+            )
+            return apply_model_coaching(
+                result, (response.choices[0].message.content or "").strip(), evidence, locale)
+
+        coached = _coach_once()
         if coached.get("advice_source") != "model":
-            return fallback
+            # 校验失败时再写一次，避免偶发格式问题直接丢掉辅导
+            coached = _coach_once()
+        if coached.get("advice_source") != "model":
+            kept = dict(fallback)
+            kept["problem_type"] = result.get("problem_type") or fallback.get("problem_type")
+            kept["comparison"] = result.get("comparison")
+            return kept
         return coached
     except Exception as exc:
         print(f"[career] 模型分析不可用: {type(exc).__name__}", flush=True)
+        if result.get("problem_type") and result.get("problem_type") != fallback.get("problem_type"):
+            kept = dict(fallback)
+            kept["problem_type"] = result.get("problem_type")
+            kept["comparison"] = result.get("comparison")
+            return kept
         return fallback
 
 
@@ -3376,20 +3391,19 @@ def career_interview(req: CareerInterviewIn, request: Request):
             return data
         prompt = (
             "Write one interview practice question for this role, grounded in the uploaded documents. "
-            "Return JSON {\"question\": \"...\"}. Do not invent employers.\n"
+            "Return only JSON {\"question\": \"...\"}. Do not write a sample answer, and do not repeat the documents. "
+            "Do not invent employers.\n"
             if english else
-            "根据这个岗位和已上传材料，写一道面试练习题。只返回 JSON {\"question\": \"...\"}。不要编造公司。\n"
+            "根据这个岗位和已上传材料，写一道面试练习题。只返回 JSON {\"question\": \"...\"}。"
+            "不要写示范回答，不要重复材料，不要编造公司。\n"
         )
         response = client_chat.chat.completions.create(
             model="deepseek-chat",
             messages=[{"role": "system", "content": prompt + evidence}],
             temperature=0.2,
-            max_tokens=200,
+            max_tokens=600,
         )
-        raw = (response.choices[0].message.content or "").strip()
-        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw).strip()
-        data = json.loads(raw)
-        question = (data or {}).get("question") if isinstance(data, dict) else ""
+        question = parse_interview_question(response.choices[0].message.content or "")
         if not question:
             return unavailable
         return {

@@ -11,6 +11,7 @@ from career_coach import (
     extract_document_text,
     interview_feedback,
     lookback_analysis,
+    parse_interview_question,
 )
 
 
@@ -309,6 +310,72 @@ class CareerCoachTests(unittest.TestCase):
         self.assertNotIn("下一步：", block)
         self.assertIn("已知：", block)
         self.assertTrue(any("财务分析 Excel" in item for item in result["known"]))
+
+    def test_generic_company_phrases_are_not_treated_as_invented_employers(self):
+        phrases = (
+            "但可能面临公司",
+            "但需要公司",
+            "你目前的岗位是否涉及公司",
+            "以及你离职后是否计划从事与原公司",
+            "分别对应的公司",
+            "分别是什么公司",
+            "所在城市及公司",
+            "先与公司",
+            "但若公司",
+            "至今任某科技公司",
+            "先争取公司",
+            "你目前在公司",
+            "但转岗机会取决于公司",
+            "你目前所在的公司",
+        )
+        base = build_career_result("公司让我签竞业协议，我该签吗", locale="zh-CN")
+        evidence = "公司让我签竞业协议，我该签吗\n2018.07-至今 某科技公司 财务专员"
+        for phrase in phrases:
+            raw = (
+                '{"known":["' + phrase + '"],"missing":["还没看协议范围"],'
+                '"options":[{"option":"先核对协议范围","tradeoff":"需要原文"}],'
+                '"next_step":"今晚把协议里的限制范围抄下来"}'
+            )
+            accepted = apply_model_coaching(base, raw, evidence, "zh-CN")
+            self.assertEqual(accepted["advice_source"], "model", phrase)
+        invented = apply_model_coaching(
+            base,
+            '{"known":["可以去华为公司试试"],"missing":[],'
+            '"options":[{"option":"先核对协议范围","tradeoff":"需要原文"}],'
+            '"next_step":"今晚把协议里的限制范围抄下来"}',
+            evidence,
+            "zh-CN",
+        )
+        self.assertEqual(invented["advice_source"], "unavailable")
+        listed = apply_model_coaching(
+            base,
+            '{"known":["简历投了很多都没有回复"],"missing":["还没列出投过的岗位"],'
+            '"options":[{"option":"列出最近投的5个岗位","tradeoff":"需要自己回忆"}],'
+            '"next_step":"今晚列出最近投递的5个岗位和回复情况"}',
+            "简历投了很多都没有回复",
+            "zh-CN",
+        )
+        self.assertEqual(listed["advice_source"], "model")
+        market = apply_model_coaching(
+            base,
+            '{"known":["市场上有120个岗位"],"missing":[],'
+            '"options":[{"option":"去投这些岗位","tradeoff":"还没核对匹配度"}],'
+            '"next_step":"去投这120个岗位"}',
+            "简历投了很多都没有回复",
+            "zh-CN",
+        )
+        self.assertEqual(market["advice_source"], "unavailable")
+
+    def test_interview_question_survives_extra_fields_and_truncation(self):
+        extra = parse_interview_question(
+            'Here is the question:\n{"question":"Tell me about a budget check.",'
+            '"answer":"sample","documents":[]}'
+        )
+        truncated = parse_interview_question(
+            '{"question":"Describe a time you checked a budget.","sample_answer":"I once'
+        )
+        self.assertEqual(extra, "Tell me about a budget check.")
+        self.assertEqual(truncated, "Describe a time you checked a budget.")
 
 
 if __name__ == "__main__":
