@@ -374,6 +374,15 @@ class CareerCoachTests(unittest.TestCase):
             "还是公司",
             "哪些公司",
             "这份竞业协议里有没有写明离职后公司",
+            "先不签，要求公司提供协议全文",
+            "可能引起公司不满",
+            "评估公司对此的接受程度",
+            "建议考虑字节跳动公司",
+            "但可要求公司不满或拖延入职/在职流程",
+            "协商结果不确定，要求公司同意修改",
+            "但过渡路径上的公司内部机会，时间不确定",
+            "但可要求公司施压或劳动关系风险",
+            "可能促成补发或调休；要求公司拒绝，关系可能紧张",
         )
         base = build_career_result("公司让我签竞业协议，我该签吗", locale="zh-CN")
         evidence = "公司让我签竞业协议，我该签吗\n2018.07-至今 某科技公司 财务专员"
@@ -385,6 +394,8 @@ class CareerCoachTests(unittest.TestCase):
             )
             accepted = apply_model_coaching(base, raw, evidence, "zh-CN")
             self.assertEqual(accepted["advice_source"], "model", phrase)
+            self.assertEqual(accepted["known"], [phrase], phrase)
+            self.assertEqual(accepted["next_step"], "今晚把协议里的限制范围抄下来")
         invented = apply_model_coaching(
             base,
             '{"known":["可以去华为公司试试"],"missing":[],'
@@ -394,7 +405,7 @@ class CareerCoachTests(unittest.TestCase):
             "zh-CN",
         )
         self.assertEqual(invented["advice_source"], "model")
-        self.assertNotIn("华为公司", invented["known"][0])
+        self.assertEqual(invented["known"], ["可以去华为公司试试"])
         tencent = apply_model_coaching(
             base,
             '{"known":["可以去腾讯公司试试"],"missing":[],'
@@ -404,7 +415,7 @@ class CareerCoachTests(unittest.TestCase):
             "zh-CN",
         )
         self.assertEqual(tencent["advice_source"], "model")
-        self.assertNotIn("腾讯公司", tencent["known"][0])
+        self.assertEqual(tencent["known"], ["可以去腾讯公司试试"])
         joined = apply_model_coaching(
             base,
             '{"known":["加入腾讯公司"],"missing":[],'
@@ -414,7 +425,7 @@ class CareerCoachTests(unittest.TestCase):
             "zh-CN",
         )
         self.assertEqual(joined["advice_source"], "model")
-        self.assertNotIn("腾讯公司", joined["known"][0])
+        self.assertEqual(joined["known"], ["加入腾讯公司"])
         from career_coach import _named_employers
         self.assertEqual(_named_employers("加入腾讯公司"), ["腾讯公司"])
         self.assertEqual(_named_employers("劳动合同或公司制度中关于加班的约定"), [])
