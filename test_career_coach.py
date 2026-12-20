@@ -160,6 +160,19 @@ class CareerCoachTests(unittest.TestCase):
         )
         self.assertNotIn("开拓并维护重点客户", offer_prompt)
         self.assertNotIn("大客户经理", offer_prompt)
+        self.assertNotIn("jd.txt", offer_prompt)
+        offer_known = build_career_result(
+            "拿到两个offer怎么选",
+            documents=[
+                {"kind": "resume", "filename": "resume.txt", "text": "开发新客户"},
+                {"kind": "jd", "filename": "jd.txt", "text": "开拓并维护重点客户"},
+            ],
+            locale="zh-CN",
+        )
+        offer_blob = " ".join(offer_known["known"])
+        self.assertNotIn("jd.txt", offer_blob)
+        self.assertNotIn("resume.txt", offer_blob)
+        self.assertNotIn("开发新客户", offer_blob)
         next_prompt = coaching_prompt(
             {"problem_type": "direction", "known": [], "missing": [], "comparison": None,
              "search": "unavailable", "salary_data": "unavailable", "options": [], "next_step": ""},

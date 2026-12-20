@@ -1564,7 +1564,10 @@ class CompanionApiTests(unittest.TestCase):
         self.assertTrue(offer_prompts)
         self.assertNotIn("企业数字化 Excel SQL 流程", offer_prompts[0])
         self.assertNotIn("财务分析 Excel 预算", offer_prompts[0])
+        self.assertNotIn("jd.txt", offer_prompts[0])
+        self.assertNotIn("resume.txt", offer_prompts[0])
         self.assertNotIn("大客户经理", offer.get("next_step") or "")
+        self.assertFalse(any("jd.txt" in item or "resume.txt" in item for item in offer.get("known") or []))
 
         next_prompts = []
 

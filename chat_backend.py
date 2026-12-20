@@ -3161,6 +3161,11 @@ def _career_desk_result(client_id: str, question: str, locale: str) -> dict:
         result["problem_type"] = kind
         use_documents = documents_relevant_to_question(question, kind)
         coach_documents = documents if use_documents else []
+        if not use_documents:
+            result["known"] = [
+                line for line in (result.get("known") or [])
+                if not re.search(r"已上传|Uploaded |原文：|resume\.txt|jd\.txt", str(line), re.I)
+            ]
         if use_documents and resume and jd:
             comparison = None
             try:

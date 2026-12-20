@@ -547,10 +547,6 @@ def _known_lines(profile, goals, checkins, memories, documents, english: bool) -
         content = item.get("content") if isinstance(item, dict) else str(item)
         if content:
             lines.append(content)
-    for doc in documents or []:
-        kind = doc.get("kind") or "other"
-        name = doc.get("filename") or kind
-        lines.append(("Uploaded " if english else "已上传") + f"{kind}: {name}")
     return lines
 
 
@@ -851,7 +847,13 @@ def build_career_result(question: str, profile=None, goals=None, checkins=None,
     if (resume or "").strip() and (jd or "").strip():
         comparison = compare_materials(resume, jd, locale)
     relevant_goals, relevant_checkins = _relevant_records(kind, question, profile, goals, checkins)
+    use_documents = documents_relevant_to_question(question, kind)
     known = _known_lines(profile, goals, checkins, memories, documents, english)
+    if use_documents:
+        for doc in documents or []:
+            doc_kind = doc.get("kind") or "other"
+            name = doc.get("filename") or doc_kind
+            known.append(("Uploaded " if english else "已上传") + f"{doc_kind}: {name}")
     missing = [] if kind == "none" else _missing_lines(kind, profile, goals, documents, english)
     options = [] if kind == "none" else _options(
         kind, english, profile, relevant_goals, relevant_checkins,
@@ -1189,7 +1191,7 @@ def documents_relevant_to_question(question: str, problem_type: str = "") -> boo
         return True
     if re.search(r"下一份|做什么|适合做|不知道自己干|next job|what to do next", text, re.I):
         return True
-    if kind == "transition" and re.search(r"简历|职位|材料|差距|补什么|缺什么|jd|resume|description", text, re.I):
+    if kind == "transition":
         return True
     return False
 
@@ -1198,10 +1200,17 @@ def coaching_prompt(result: dict, question: str, locale: str = "zh-CN", document
     """给 deepseek-chat 的职业台提示。只能根据给定证据写。"""
     english = _english(locale)
     use_documents = documents_relevant_to_question(question, result.get("problem_type") or "")
+    known = list(result.get("known") or [])
+    if not use_documents:
+        # 无关问题不把已上传文件名或原文带进辅导证据
+        known = [
+            line for line in known
+            if not re.search(r"已上传|Uploaded |原文：|resume\.txt|jd\.txt", str(line), re.I)
+        ]
     evidence = {
         "question": question,
         "problem_type": result.get("problem_type"),
-        "known": result.get("known"),
+        "known": known,
         "missing": result.get("missing"),
         "comparison": result.get("comparison") if use_documents else None,
         "documents": [
