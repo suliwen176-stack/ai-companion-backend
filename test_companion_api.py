@@ -1640,7 +1640,7 @@ class CompanionApiTests(unittest.TestCase):
 
         def _review_without_clear(**kwargs):
             return _reply_raw(json.dumps({
-                "present": ["situation"],
+                "present": ["situation", "action"],
                 "missing": ["result"],
                 "relevance": "related",
                 "next_step": "Answer again and add the result.",
@@ -1655,9 +1655,33 @@ class CompanionApiTests(unittest.TestCase):
             }).json()
         self.assertEqual(no_clear["advice_source"], "model")
         self.assertTrue(no_clear["clear"])
-        self.assertEqual(no_clear["present"], ["situation"])
+        self.assertEqual(no_clear["present"], ["situation", "action"])
         self.assertEqual(no_clear["missing"], ["result"])
         self.assertIn("not a prediction", no_clear["note"])
+        self.assertNotIn("、", no_clear["clear"])
+        self.assertIn("situation, action", no_clear["clear"])
+
+        def _candidate_review(**kwargs):
+            self.assertIn("Address the reader as you", kwargs["messages"][0]["content"])
+            return _reply_raw(json.dumps({
+                "clear": "The candidate named a situation.",
+                "present": ["situation"],
+                "missing": ["result"],
+                "relevance": "related",
+                "next_step": "Ask the candidate to walk through the result.",
+            }))
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_candidate_review):
+            spoken = self.client.post("/api/career/interview", headers=headers, json={
+                "action": "answer",
+                "question": "Tell me about a budget check.",
+                "answer": "I checked the hours.",
+                "locale": "en",
+            }).json()
+        self.assertEqual(spoken["advice_source"], "model")
+        self.assertNotIn("candidate", spoken["clear"].lower())
+        self.assertNotIn("candidate", spoken["next_step"].lower())
+        self.assertIn("you", spoken["next_step"].lower())
 
         def _truncated_english(**kwargs):
             self.assertGreaterEqual(kwargs.get("max_tokens") or 0, 400)

@@ -1229,7 +1229,9 @@ def coaching_prompt(result: dict, question: str, locale: str = "zh-CN", document
             "Use only the evidence. Use uploaded resume or job-description text only when it is included. "
             "Do not redirect an unrelated offer, workplace, or layoff question to a saved job description. "
             "Do not invent an employer, salary, search result, or job count. "
-            "If the situation is unclear, ask one question about the user's situation. Do not ask them to pick a category. "
+            "If the situation is unclear, ask one question about your situation. Do not ask you to pick a category. "
+            "Write every user-facing sentence to the reader as you. Do not write the user, the candidate, or 对方. "
+            "Use English punctuation in lists. "
             "If search is unavailable, do not say a search was done. "
             "known and missing are lists of strings. next_step is one checkable action.\n"
             + json.dumps(evidence, ensure_ascii=False)
@@ -1239,7 +1241,8 @@ def coaching_prompt(result: dict, question: str, locale: str = "zh-CN", document
         "只有证据里给出了简历或职位描述原文时，才使用这些材料。"
         "不要把无关的 offer、职场或离职问题转到已保存的职位描述上。"
         "options 是含 option 和 tradeoff 的列表。不要编造公司、薪资、搜索结果或岗位数量。"
-        "情况不清时，只问一个关于对方处境的问题，不要让对方挑选分类。"
+        "情况不清时，只问一个关于你处境的问题，不要让你挑选分类。"
+        "写给用户看的句子用「你」或不使用人称，不要写对方、用户、提问者。"
         "搜索不可用时，不要说已经搜索过。known 和 missing 是字符串列表。next_step 是一件能核对的事。\n"
         + json.dumps(evidence, ensure_ascii=False)
     )
@@ -1488,6 +1491,27 @@ def parse_interview_question(raw: str) -> str:
         return match.group(1).strip()
 
 
+def address_as_user(value, locale: str = "zh-CN"):
+    """把写给用户看的第三人称改成第二人称。只改人称和英文列表标点，不改其余句子。"""
+    english = _english(locale)
+    if isinstance(value, str):
+        text = value
+        if english:
+            text = re.sub(r"\bthe candidate\b", "you", text, flags=re.I)
+            text = re.sub(r"\bthe user\b", "you", text, flags=re.I)
+            text = text.replace("、", ", ")
+        else:
+            text = text.replace("提问者", "你")
+            text = re.sub(r"用户(?!留存|增长|画像|需求|体验)", "你", text)
+            text = text.replace("对方", "你")
+        return text
+    if isinstance(value, list):
+        return [address_as_user(item, locale) for item in value]
+    if isinstance(value, dict):
+        return {key: address_as_user(item, locale) for key, item in value.items()}
+    return value
+
+
 def apply_model_coaching(result: dict, raw: str, evidence: str, locale: str = "zh-CN") -> dict:
     """模型结果能核对时采用。编造或格式不对时保持有限核对。"""
     english = _english(locale)
@@ -1527,13 +1551,14 @@ def apply_model_coaching(result: dict, raw: str, evidence: str, locale: str = "z
         if number not in source:
             return result
     # 以「公司」结尾的普通说法不改写，也不因此丢掉整份辅导。
+    # 第三人称只改成人称，不因此丢掉辅导。
     updated = dict(result)
-    updated["known"] = [str(item) for item in known]
-    updated["missing"] = [str(item) for item in missing]
-    updated["options"] = clean_options
-    updated["next_step"] = next_step.strip()
+    updated["known"] = address_as_user([str(item) for item in known], locale)
+    updated["missing"] = address_as_user([str(item) for item in missing], locale)
+    updated["options"] = address_as_user(clean_options, locale)
+    updated["next_step"] = address_as_user(next_step.strip(), locale)
     if clarifying:
-        updated["clarifying_question"] = clarifying
+        updated["clarifying_question"] = address_as_user(clarifying, locale)
     if data.get("problem_type") in PROBLEM_TYPES:
         updated["problem_type"] = data.get("problem_type")
     updated["advice_source"] = "model"

@@ -1,4 +1,5 @@
 """职业分类、材料对比、回顾和面试反馈。不调用付费模型。"""
+import json
 import unittest
 
 from career_coach import (
@@ -11,6 +12,8 @@ from career_coach import (
     extract_document_text,
     interview_feedback,
     lookback_analysis,
+    address_as_user,
+    coaching_prompt,
     parse_interview_question,
 )
 
@@ -460,6 +463,56 @@ class CareerCoachTests(unittest.TestCase):
             "zh-CN",
         )
         self.assertEqual(market["advice_source"], "unavailable")
+
+    def test_user_facing_coaching_speaks_in_second_person(self):
+        prompt = coaching_prompt(
+            {"problem_type": "salary", "known": [], "missing": [], "comparison": None,
+             "search": "unavailable", "salary_data": "unavailable", "options": [], "next_step": ""},
+            "拿到两个offer怎么选",
+            "zh-CN",
+        )
+        self.assertIn("关于你处境", prompt)
+        self.assertNotIn("关于对方处境", prompt)
+        base = build_career_result("拿到两个offer怎么选", locale="zh-CN")
+        rewritten = apply_model_coaching(
+            base,
+            '{"known":["对方拿到两个offer"],"missing":["公司要求对方签署竞业协议"],'
+            '"options":[{"option":"请对方补充两个offer的公司、岗位、薪资","tradeoff":"用户还没写下截止日期"}],'
+            '"next_step":"请对方补充两个offer的公司、岗位、薪资",'
+            '"clarifying_question":"提问者最看重哪一项？"}',
+            "拿到两个offer怎么选",
+            "zh-CN",
+        )
+        self.assertEqual(rewritten["advice_source"], "model")
+        blob = json.dumps(rewritten, ensure_ascii=False)
+        self.assertNotIn("对方", rewritten["next_step"])
+        self.assertNotIn("对方", rewritten["known"][0])
+        self.assertNotIn("对方", rewritten["missing"][0])
+        self.assertNotIn("对方", rewritten["options"][0]["option"])
+        self.assertNotIn("用户", rewritten["options"][0]["tradeoff"])
+        self.assertNotIn("提问者", rewritten["clarifying_question"])
+        self.assertIn("你", rewritten["next_step"])
+        self.assertEqual(address_as_user("用户留存还没写清", "zh-CN"), "用户留存还没写清")
+        english = apply_model_coaching(
+            base,
+            '{"known":["the user has two offers"],"missing":["the candidate has not listed salary"],'
+            '"options":[{"option":"List both offers","tradeoff":"the user still needs dates"}],'
+            '"next_step":"Ask the candidate to list salary, location, and start date",'
+            '"clarifying_question":"Which constraint matters most to the user?"}',
+            "I have two offers. How should I choose?",
+            "en",
+        )
+        self.assertEqual(english["advice_source"], "model")
+        english_blob = json.dumps({
+            "known": english["known"],
+            "missing": english["missing"],
+            "options": english["options"],
+            "next_step": english["next_step"],
+            "clarifying_question": english["clarifying_question"],
+        }).lower()
+        self.assertNotIn("the user", english_blob)
+        self.assertNotIn("the candidate", english_blob)
+        self.assertIn("you", english["next_step"].lower())
 
     def test_interview_question_survives_extra_fields_and_truncation(self):
         extra = parse_interview_question(

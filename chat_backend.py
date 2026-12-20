@@ -28,6 +28,7 @@ from sqlalchemy import UniqueConstraint, create_engine, Column, Integer, String,
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 from career_coach import (
+    address_as_user,
     apply_model_classification,
     apply_model_coaching,
     apply_model_comparison,
@@ -3365,10 +3366,12 @@ def career_interview(req: CareerInterviewIn, request: Request):
                 "Return JSON with clear, present, missing, relevance, next_step. "
                 "present and missing must be lists of strings. "
                 "relevance must be related, unclear, or unchecked. "
-                "Do not predict the interview result. Do not invent employers or salaries.\n"
+                "Do not predict the interview result. Do not invent employers or salaries. "
+                "Address the reader as you. Do not write the candidate or the user. Use English punctuation in lists.\n"
                 if english else
                 "只用下面的证据审阅这段面试练习回答。返回 JSON，包含 clear、present、missing、relevance、next_step。"
                 "present 和 missing 必须是字符串列表。relevance 只能是 related、unclear 或 unchecked。"
+                "写给用户看的句子用「你」或不使用人称，不要写对方、用户、提问者。"
                 "不要预测面试结果，不要编造公司或薪资。\n"
             )
             response = client_chat.chat.completions.create(
@@ -3399,14 +3402,18 @@ def career_interview(req: CareerInterviewIn, request: Request):
                     return unavailable
                 bits = []
                 if data["present"]:
-                    bits.append(("Present: " if english else "已有：") + "、".join(data["present"]))
+                    joiner = ", " if english else "、"
+                    bits.append(("Present: " if english else "已有：") + joiner.join(data["present"]))
                 if data["missing"]:
-                    bits.append(("Missing: " if english else "还缺：") + "、".join(data["missing"]))
+                    joiner = ", " if english else "、"
+                    bits.append(("Missing: " if english else "还缺：") + joiner.join(data["missing"]))
                 if next_step.strip():
                     bits.append(next_step.strip())
                 clear = " ".join(bits)
-            data["clear"] = clear
-            data["next_step"] = next_step
+            data["clear"] = address_as_user(clear, locale)
+            data["present"] = address_as_user(data["present"], locale)
+            data["missing"] = address_as_user(data["missing"], locale)
+            data["next_step"] = address_as_user(next_step, locale)
             data["status"] = "success"
             data["locale"] = locale
             data["advice_source"] = "model"
