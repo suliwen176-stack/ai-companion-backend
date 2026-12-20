@@ -1205,6 +1205,27 @@ class CompanionApiTests(unittest.TestCase):
             chat_backend.CHARACTERS["girl"]["voice_en"],
             chat_backend.CHARACTERS["chen"]["voice_en"])
         self.assertGreaterEqual(int(chat_backend.CHARACTERS["an"]["rate"].rstrip("%")), -4)
+        wei = chat_backend.CHARACTERS["wei"]
+        man = chat_backend.CHARACTERS["man"]
+        self.assertEqual(wei["voice"], "zh-TW-HsiaoYuNeural")
+        self.assertEqual(wei["rate"], "+25%")
+        self.assertEqual(wei["pitch"], "-8Hz")
+        self.assertEqual(wei["rate_en"], "+18%")
+        self.assertEqual(wei["pitch_en"], "-4Hz")
+        self.assertEqual(wei["alt_zh"]["rate"], "+20%")
+        self.assertEqual(wei["alt_en"]["rate"], "+12%")
+        self.assertEqual(wei["sf_speed"], 1.0)
+        self.assertNotIn("说话慢", wei["persona"])
+        self.assertEqual(man["voice"], "zh-TW-HsiaoYuNeural")
+        self.assertEqual(man["rate"], "+25%")
+        self.assertEqual(man["pitch"], "-12Hz")
+        self.assertEqual(man["rate_en"], "+15%")
+        self.assertEqual(man["pitch_en"], "-2Hz")
+        self.assertEqual(man["alt_zh"]["rate"], "+22%")
+        self.assertEqual(man["alt_en"]["rate"], "+12%")
+        self.assertEqual(man["sf_speed"], 1.0)
+        self.assertEqual(chat_backend.CHARACTERS["girl"]["rate"], "-5%")
+        self.assertEqual(chat_backend.CHARACTERS["chen"]["rate_en"], "-4%")
 
         heard = []
 

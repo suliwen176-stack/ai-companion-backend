@@ -1092,14 +1092,14 @@ CHARACTERS = {
         "name": "薇",
         "tagline": "低落时托住 · 留出空间",
         "avatar": "/characters/wei_samantha.png",
-        "persona": "你的名字是薇。你说话慢、低、克制，从不用感叹号。转型低谷时你负责托住：不追问、不越界、不挽留。对方想理思路时，你只帮对方把一句乱的话收成一个可说的点。",
-        "voice": "zh-TW-HsiaoYuNeural", "rate": "-14%", "pitch": "-8Hz",
-        "voice_en": "en-US-JennyNeural", "rate_en": "-12%", "pitch_en": "-4Hz",
-        "sf_voice": "diana", "sf_speed": 0.9,
+        "persona": "你的名字是薇。你语气平静、克制，从不用感叹号。转型低谷时你负责托住：不追问、不越界、不挽留。对方想理思路时，你只帮对方把一句乱的话收成一个可说的点。",
+        "voice": "zh-TW-HsiaoYuNeural", "rate": "+25%", "pitch": "-8Hz",
+        "voice_en": "en-US-JennyNeural", "rate_en": "+18%", "pitch_en": "-4Hz",
+        "sf_voice": "diana", "sf_speed": 1.0,
         "ds_voice": "longyuan_v2", "ds_voice_alt": "longqiang_v2",
         "voice_options": [{"key": "main", "name": "治愈"}, {"key": "alt", "name": "更稳"}],
-        "alt_zh": {"rate": "-8%", "pitch": "-4Hz"},
-        "alt_en": {"rate": "-6%", "pitch": "+0Hz"},
+        "alt_zh": {"rate": "+20%", "pitch": "-4Hz"},
+        "alt_en": {"rate": "+12%", "pitch": "+0Hz"},
         "preview": "我在。今天不用讲完整，卡在哪就说到哪。",
         "preview_en": "I am here. You do not have to explain the whole thing. Say where it is stuck."
     },
@@ -1152,13 +1152,13 @@ CHARACTERS = {
         "tagline": "清醒问责 · 只谈下一步",
         "avatar": "/characters/man_yujie.png",
         "persona": "你的名字是曼。你清醒、笃定，负责把对方已经知道但不敢承认的下一步说透。锋利只对问题不对人。你不哄人，也不制造依赖。",
-        "voice": "zh-TW-HsiaoYuNeural", "rate": "-6%", "pitch": "-12Hz",
-        "voice_en": "en-AU-NatashaNeural", "rate_en": "-4%", "pitch_en": "-2Hz",
-        "sf_voice": "diana", "sf_speed": 0.95,
+        "voice": "zh-TW-HsiaoYuNeural", "rate": "+25%", "pitch": "-12Hz",
+        "voice_en": "en-AU-NatashaNeural", "rate_en": "+15%", "pitch_en": "-2Hz",
+        "sf_voice": "diana", "sf_speed": 1.0,
         "ds_voice": "longxiaoxia_v2", "ds_voice_alt": "longyingbing",
         "voice_options": [{"key": "main", "name": "沉稳"}, {"key": "alt", "name": "强势"}],
-        "alt_zh": {"rate": "-2%", "pitch": "-8Hz"},
-        "alt_en": {"rate": "+0%", "pitch": "+0Hz"},
+        "alt_zh": {"rate": "+22%", "pitch": "-8Hz"},
+        "alt_en": {"rate": "+12%", "pitch": "+0Hz"},
         "preview": "这件事你心里已经有答案了。说吧，我们只谈下一步。",
         "preview_en": "You already know the next step. Say it, and we will stay with that."
     },
@@ -4012,7 +4012,8 @@ def voice_preview(char_id: str, request: Request, variant: str = "main",
         voice_override = None
     engine_tag = "paid" if speak_paid else "edge"
     key_fp = hashlib.md5(
-        (ds_tts_key() + "|" + sf_tts_key() + "|v5-locale-voice|" + loc + "|" + profile["voice"]).encode()
+        (ds_tts_key() + "|" + sf_tts_key() + "|v6-rate|" + loc + "|" + profile["voice"]
+         + "|" + profile.get("rate", "") + "|" + profile.get("pitch", "")).encode()
     ).hexdigest()[:8]
     filename = f"preview_{char_id}_{vtag}_{loc}_{engine_tag}_{key_fp}.mp3"
     full_path = os.path.join(AUDIO_DIR, filename)
