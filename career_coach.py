@@ -1177,10 +1177,13 @@ def documents_relevant_to_question(question: str, problem_type: str = "") -> boo
     ):
         return True
     kind = problem_type or ""
-    # 加班、竞业、offer 比较不把已保存的职位描述扯进来
+    # offer 比较即使被分成 direction，也不使用已保存的职位描述
+    if re.search(r"offer|录用通知", text, re.I):
+        return False
+    # 加班、竞业不把已保存的职位描述扯进来
     if kind in {"workplace", "salary"}:
         return False
-    if re.search(r"加班|竞业|两个offer|两个 offer", text, re.I) and kind not in {"direction", "resume", "skill_gap"}:
+    if re.search(r"加班|竞业", text, re.I):
         return False
     if kind in {"resume", "skill_gap", "direction"}:
         return True
@@ -1445,6 +1448,48 @@ def _employer_in_evidence(name: str, source: str) -> bool:
     return bool(stem) and stem in source
 
 
+_GRAMMAR_IN_STEM = re.compile(r"[的了是和或后些哪还与及在把被让给对向从到]")
+
+
+def _distinctive_employer(name: str) -> bool:
+    """只把短专名、有限公司或英文公司后缀当成需要拿掉的编造雇主。"""
+    key = (name or "").strip()
+    if not key:
+        return False
+    if key.endswith("有限公司") or re.search(r"\b(?:Inc|Corp|Ltd|LLC|Company)\b", key):
+        return True
+    if not key.endswith("公司"):
+        return False
+    stem = key[:-2]
+    return 2 <= len(stem) <= 4 and not _GRAMMAR_IN_STEM.search(stem)
+
+
+def _neutralize_invented_employers(value, source: str, english: bool):
+    """证据里没有的专名雇主只改这一处说法，不丢掉整份辅导。"""
+    replacement = "the company" if english else "该公司"
+    if isinstance(value, str):
+        def _replace(match):
+            prefix = match.group(1) or ""
+            name = match.group(2) if match.lastindex and match.lastindex >= 2 else match.group(0)
+            if _employer_in_evidence(name, source) or not _distinctive_employer(name):
+                return match.group(0)
+            return prefix + replacement
+        text = re.sub(r"()([\u4e00-\u9fff]{2,16}有限公司)", _replace, value)
+        # 公司名只取紧挨着的两到三字，避免把「可以去华为公司」整段吃掉
+        text = re.sub(r"(加入|进入|去|到)?([\u4e00-\u9fff]{2,3}公司)", _replace, text)
+        text = re.sub(
+            r"()(\b[A-Z][A-Za-z0-9&.\-]+(?:\s+[A-Z][A-Za-z0-9&.\-]+){0,3}\s+(?:Inc|Corp|Ltd|LLC|Company)\b)",
+            _replace,
+            text,
+        )
+        return text
+    if isinstance(value, list):
+        return [_neutralize_invented_employers(item, source, english) for item in value]
+    if isinstance(value, dict):
+        return {key: _neutralize_invented_employers(item, source, english) for key, item in value.items()}
+    return value
+
+
 def _fabricated_open_role_count(blob: str) -> bool:
     """只拒绝把在招岗位数量说成事实。让用户列出自己投过的岗位不算。"""
     text = blob or ""
@@ -1523,14 +1568,17 @@ def apply_model_coaching(result: dict, raw: str, evidence: str, locale: str = "z
     for number in re.findall(r"\d+(?:\.\d+)?\s*(?:万|元|k|K)", blob):
         if number not in source:
             return result
-    for company in _named_employers(blob):
-        if not _employer_in_evidence(company, source):
-            return result
+    # 普通「公司」说法不再整份作废。证据里没有的短专名只改掉那一处。
+    known = _neutralize_invented_employers([str(item) for item in known], source, english)
+    missing = _neutralize_invented_employers([str(item) for item in missing], source, english)
+    clean_options = _neutralize_invented_employers(clean_options, source, english)
+    next_step = _neutralize_invented_employers(next_step.strip(), source, english)
+    clarifying = _neutralize_invented_employers(clarifying, source, english)
     updated = dict(result)
-    updated["known"] = [str(item) for item in known]
-    updated["missing"] = [str(item) for item in missing]
+    updated["known"] = known
+    updated["missing"] = missing
     updated["options"] = clean_options
-    updated["next_step"] = next_step.strip()
+    updated["next_step"] = next_step
     if clarifying:
         updated["clarifying_question"] = clarifying
     if data.get("problem_type") in PROBLEM_TYPES:

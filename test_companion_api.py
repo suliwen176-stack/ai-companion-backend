@@ -1542,7 +1542,7 @@ class CompanionApiTests(unittest.TestCase):
         def _offer(**kwargs):
             system = kwargs["messages"][0]["content"]
             if "给这个职业问题分类" in system or "Classify" in system:
-                return _reply_raw('{"problem_type":"salary"}')
+                return _reply_raw('{"problem_type":"direction"}')
             if "比较简历和职位描述" in system or "Compare the resume" in system:
                 raise AssertionError("offer question should not compare saved documents")
             offer_prompts.append(system)
