@@ -1,9 +1,12 @@
 """职业辅导的可核对步骤。不连数据库，不调用付费模型。
 
 分类、材料对比、回顾分析和面试反馈都从用户自己的文字和已确认记录得出。
-没有外部职业库时，明确说外部数据不可用，不编造薪资或岗位数量。
+英文职业和技能名称可对照内置的 O*NET 31.1 名称表。中文对照只使用用户材料里抽出的完整短语。
+不编造薪资或岗位数量。
 """
 import io
+import json
+import os
 import re
 
 PROBLEM_TYPES = (
@@ -16,13 +19,16 @@ PROBLEM_TYPES = (
     "workplace",
     "layoff",
     "learning",
+    "unclear",
 )
 
-# 先匹配更具体的类型，避免「转」把所有问题都收成转型。
+# 先匹配更具体的类型。分数高的优先；平手时按这个顺序。
 _RULES = (
     ("layoff", (
         "裁员", "被裁", "合同到期", "合同结束", "不续签", "失业", "优化掉",
+        "劝退", "辞退", "被开除", "被优化", "试用期被",
         "laid off", "layoff", "redundan", "contract end", "contract is ending",
+        "fired", "dismissed", "let go",
     )),
     ("salary", (
         "涨薪", "加薪", "薪资", "工资", "谈薪", "offer", "薪酬", "待遇",
@@ -35,19 +41,23 @@ _RULES = (
         "简历", "履历", "职位描述", "岗位描述", "jd", "resume", "cv", "job description",
     )),
     ("workplace", (
-        "领导不认可", "怎么沟通", "和领导", "同事", "汇报", "绩效面谈",
-        "manager", "workplace", "communicat", "feedback from",
+        "领导不认可", "怎么沟通", "和领导", "同事", "汇报", "绩效面谈", "试用期",
+        "manager", "workplace", "communicat", "feedback from", "probation",
     )),
     ("skill_gap", (
         "技能差距", "缺什么技能", "能力不够", "skill gap", "missing skill",
     )),
     ("learning", (
-        "学一门", "从哪学", "学什么", "考证", "课程", "自学",
+        "学一门", "从哪学", "学什么", "考证", "课程", "自学", "读研", "考研",
+        "研究生", "读博", "留学",
         "what to study", "learn next", "certificat", "course",
+        "graduate school", "master's", "masters degree",
     )),
     ("direction", (
         "适合做什么", "适合什么工作", "不知道做什么", "方向不清", "职业方向",
+        "出国工作", "海外工作", "该不该换",
         "what job suits", "what should i do", "career direction", "which career",
+        "work abroad", "working abroad",
     )),
     ("transition", (
         "转行", "转型", "转去做", "从哪开始", "换工作", "跳槽",
@@ -55,30 +65,90 @@ _RULES = (
     )),
 )
 
-_STOP = {
+_CAREER_SIGNALS = (
+    "工作", "职业", "岗位", "上班", "求职", "找工作", "跳槽", "老板", "同事",
+    "公司", "面试", "简历", "工资", "读研", "出国", "试用期", "领导",
+    "job", "career", "work", "role", "offer", "resume", "interview",
+)
+
+_STOP_EN = {
     "the", "and", "for", "with", "that", "this", "from", "your", "you", "are",
     "was", "were", "have", "has", "will", "can", "not", "but", "job", "work",
     "role", "team", "using", "use", "our", "their", "about",
 }
+_STOP_ZH = {
+    "熟悉", "负责", "需要", "掌握", "精通", "了解", "具备", "要求", "以及",
+    "相关", "工作", "岗位", "能力", "可以", "进行", "具有", "优先",
+}
+_MARKERS = (
+    "需要", "负责", "熟悉", "掌握", "精通", "了解", "具备", "能够", "要求",
+    "擅长", "会用", "任职",
+)
+_REFERENCE = None
+
+
+def _english(locale: str) -> bool:
+    return (locale or "").lower().startswith("en")
+
+
+def _load_reference() -> dict:
+    global _REFERENCE
+    if _REFERENCE is not None:
+        return _REFERENCE
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "onet_reference.json")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            _REFERENCE = json.load(handle)
+    except (OSError, json.JSONDecodeError):
+        _REFERENCE = {}
+    return _REFERENCE
+
+
+def taxonomy_citation(locale: str = "zh-CN") -> str:
+    ref = _load_reference()
+    if not ref:
+        return (
+            "Outside occupation data is unavailable."
+            if _english(locale) else
+            "外部职业数据目前不可用。"
+        )
+    if _english(locale):
+        return (
+            "English occupation, skill, and software names can be checked against the "
+            "O*NET 31.1 Database by the U.S. Department of Labor, Employment and Training "
+            "Administration (USDOL/ETA), used under the CC BY 4.0 license "
+            "(https://creativecommons.org/licenses/by/4.0/). Only names were extracted. "
+            "USDOL/ETA has not approved, endorsed, or tested this use. O*NET does not "
+            "include Chinese occupation titles, so Chinese phrases are taken only from "
+            "the documents you provided."
+        )
+    return (
+        "英文职业、技能和软件名称可对照美国劳工部就业与培训管理局发布的 O*NET 31.1 Database，"
+        "按 CC BY 4.0 使用（https://creativecommons.org/licenses/by/4.0/）。这里只抽取了名称，"
+        "美国劳工部没有认可或测试这次使用。O*NET 不含中文职业名称，所以中文短语只从你提供的材料里抽取。"
+    )
 
 
 def classify_career_problem(text: str) -> str:
-    """返回问题类型。认不出时返回空字符串，不硬套。"""
+    """返回问题类型。职业相关但类型不清时返回 unclear，不硬套。"""
     raw = (text or "").strip().lower()
     if not raw:
         return ""
-    for kind, words in _RULES:
-        if any(word in raw for word in words):
-            return kind
+    scores = []
+    for index, (kind, words) in enumerate(_RULES):
+        score = sum(1 for word in words if word in raw)
+        if score:
+            scores.append((score, -index, kind))
+    if scores:
+        scores.sort(reverse=True)
+        return scores[0][2]
+    if any(signal in raw for signal in _CAREER_SIGNALS):
+        return "unclear"
     return ""
 
 
 def is_career_question(text: str) -> bool:
     return bool(classify_career_problem(text))
-
-
-def _english(locale: str) -> bool:
-    return (locale or "").lower().startswith("en")
 
 
 def extract_document_text(filename: str, data: bytes) -> str:
@@ -104,13 +174,72 @@ def extract_document_text(filename: str, data: bytes) -> str:
     raise RuntimeError("Unsupported file type")
 
 
+def _strip_markers(phrase: str) -> str:
+    text = (phrase or "").strip(" ，。；、")
+    changed = True
+    while changed and text:
+        changed = False
+        for marker in _MARKERS:
+            if text.startswith(marker):
+                text = text[len(marker):].strip()
+                changed = True
+    return text.strip(" 的了着过")
+
+
+def _chinese_phrases(text: str) -> list:
+    found = []
+    for chunk in re.split(r"[，。；;、！？!?\n\r,/|]+", text or ""):
+        chunk = _strip_markers(chunk)
+        if not chunk:
+            continue
+        for piece in re.split(r"以及|和|与|及", chunk):
+            piece = _strip_markers(piece)
+            piece = re.sub(r"[A-Za-z][A-Za-z0-9+#.]*", " ", piece)
+            piece = re.sub(r"\s+", "", piece)
+            if len(piece) < 2 or piece in _STOP_ZH:
+                continue
+            if not re.search(r"[\u4e00-\u9fff]", piece):
+                continue
+            found.append(piece)
+    return found
+
+
+def _latin_terms(text: str) -> list:
+    found = []
+    for token in re.findall(r"[A-Za-z][A-Za-z0-9+#.]{1,}", text or ""):
+        if token.lower() in _STOP_EN:
+            continue
+        found.append(token)
+    return found
+
+
+def _reference_hits(text: str) -> list:
+    """在原文里找完整的 O*NET 英文名称，不做中文切词。"""
+    ref = _load_reference()
+    if not ref or not text:
+        return []
+    lowered = text.lower()
+    hits = []
+    names = list(ref.get("occupations") or []) + list(ref.get("skills") or []) + list(ref.get("software") or [])
+    names.sort(key=len, reverse=True)
+    for name in names:
+        needle = name.lower()
+        if len(needle) < 3:
+            continue
+        if needle in lowered:
+            hits.append(name)
+        if len(hits) >= 20:
+            break
+    return hits
+
+
 def skill_terms(text: str) -> list:
-    """从用户材料里抽出可对比的词，不引用外部职业库。"""
+    """抽出可对比的完整短语和英文名称。不把中文切成任意字片。"""
     found = []
     seen = set()
-    for token in re.findall(r"[A-Za-z][A-Za-z0-9+#.]{2,}|[\u4e00-\u9fff]{2,8}", text or ""):
+    for token in _reference_hits(text) + _latin_terms(text) + _chinese_phrases(text):
         key = token.lower()
-        if key in _STOP or key in seen:
+        if key in seen or key in _STOP_ZH or key in _STOP_EN:
             continue
         seen.add(key)
         found.append(token)
@@ -120,7 +249,7 @@ def skill_terms(text: str) -> list:
 
 
 def compare_materials(resume_text: str, jd_text: str, locale: str = "zh-CN") -> dict:
-    """只比较用户给的简历和职位描述。没有外部岗位库。"""
+    """比较用户给的简历和职位描述。中文只比完整短语。"""
     english = _english(locale)
     resume_terms = skill_terms(resume_text)
     jd_terms = skill_terms(jd_text)
@@ -129,23 +258,28 @@ def compare_materials(resume_text: str, jd_text: str, locale: str = "zh-CN") -> 
     shared = [item for item in jd_terms if item.lower() in resume_keys]
     missing = [item for item in jd_terms if item.lower() not in resume_keys]
     extra = [item for item in resume_terms if item.lower() not in jd_keys]
-    note = (
-        "This comparison uses only the resume and job description you provided. "
-        "No outside occupation database is bundled, so market demand is not estimated."
-        if english else
-        "这次对比只用你提供的简历和职位描述。没有内置外部职业库，所以不估计市场需求。"
-    )
-    if not (resume_text or "").strip() or not (jd_text or "").strip():
-        note = (
-            "A skill comparison needs both a resume and a job description. Outside occupation data is unavailable."
+    ref = _load_reference()
+    taxonomy = "onet-31.1" if ref else "unavailable"
+    note = taxonomy_citation(locale)
+    if (resume_text or "").strip() and (jd_text or "").strip():
+        prefix = (
+            "This comparison uses phrases taken from the resume and job description you provided. "
             if english else
-            "技能对比需要简历和职位描述都在。外部职业数据目前不可用。"
+            "这次对比使用从你提供的简历和职位描述里抽出的完整短语。"
         )
+        note = prefix + note
+    else:
+        note = (
+            "A skill comparison needs both a resume and a job description. "
+            if english else
+            "技能对比需要简历和职位描述都在。"
+        ) + note
     return {
         "shared": shared[:12],
         "missing_from_resume": missing[:12],
         "only_in_resume": extra[:12],
-        "external_taxonomy": "unavailable",
+        "external_taxonomy": taxonomy,
+        "taxonomy_source": taxonomy_citation(locale),
         "note": note,
     }
 
@@ -191,11 +325,11 @@ def _missing_lines(kind: str, profile, goals, documents, english: bool) -> list:
     missing = []
     profile = profile or {}
     kinds = {doc.get("kind") for doc in documents or []}
-    if kind in {"direction", "transition"} and not (profile.get("to_role") or "").strip():
+    if kind in {"direction", "transition", "unclear"} and not (profile.get("to_role") or "").strip():
         missing.append("Target direction is not written." if english else "目标方向还没写。")
     if kind in {"direction", "transition"} and not (profile.get("from_role") or "").strip():
         missing.append("Current or previous role is not written." if english else "现在或原来的角色还没写。")
-    if not goals:
+    if kind != "unclear" and not goals:
         missing.append("No confirmed active goal." if english else "还没有已确认的进行中目标。")
     if kind in {"resume", "skill_gap"} and "resume" not in kinds:
         missing.append("No resume has been uploaded." if english else "还没有上传简历。")
@@ -213,10 +347,86 @@ def _missing_lines(kind: str, profile, goals, documents, english: bool) -> list:
             if english else
             "面试练习需要岗位，以及一段可以核对的回答。"
         )
+    if kind == "unclear":
+        missing.append(
+            "The question does not yet say which career decision this is."
+            if english else
+            "这个问题还没说清是哪一类职业决定。"
+        )
     return missing
 
 
-def _options(kind: str, english: bool) -> list:
+def _record_bits(profile, goals, checkins):
+    profile = profile or {}
+    goal = (goals or [None])[0] or {}
+    checkin = (checkins or [None])[0] or {}
+    return {
+        "from_role": (profile.get("from_role") or "").strip(),
+        "to_role": (profile.get("to_role") or "").strip(),
+        "goal": (goal.get("title") or "").strip(),
+        "progress": goal.get("progress"),
+        "note": (checkin.get("note") or "").strip(),
+    }
+
+
+def _options(kind: str, english: bool, profile=None, goals=None, checkins=None) -> list:
+    bits = _record_bits(profile, goals, checkins)
+    from_role = bits["from_role"]
+    to_role = bits["to_role"]
+    goal = bits["goal"]
+    progress = bits["progress"]
+    note = bits["note"]
+    if kind == "unclear":
+        question = (
+            "Which is this about: direction, a job change, skills, a resume, an interview, pay, a workplace conversation, a layoff, or what to study?"
+            if english else
+            "这件事更接近哪一类：方向、转岗、技能、简历、面试、薪酬、职场沟通、离职，还是接下来学什么？"
+        )
+        return [{"option": question, "tradeoff": (
+            "One answer is enough to choose the next step. No type is assumed."
+            if english else
+            "回答这一句就够选定下一步。这里不先假定类型。"
+        )}]
+    if kind == "transition" and (from_role or to_role or goal):
+        left = from_role or ("the current role" if english else "现在的角色")
+        right = to_role or ("the target role" if english else "目标角色")
+        goal_bit = (
+            f" Goal \"{goal}\" is at {progress}%."
+            if goal and english else
+            (f"目标「{goal}」现在是 {progress}%。" if goal else "")
+        )
+        note_bit = (
+            f" Latest check-in: {note}."
+            if note and english else
+            (f"最近一条进展：{note}。" if note else "")
+        )
+        if english:
+            return [
+                {"option": f"List one thing from {left} that {right} can use, and one gap that is still open.{goal_bit}{note_bit}",
+                 "tradeoff": "Uses only the direction and records already saved"},
+                {"option": f"Write the smallest task that would move {goal or right} forward this week",
+                 "tradeoff": "Narrower than a full switch, and easier to check later"},
+            ]
+        return [
+            {"option": f"列出「{left}」里「{right}」用得上的一项，以及还缺的一项。{goal_bit}{note_bit}",
+             "tradeoff": "只用已经记下的方向和记录"},
+            {"option": f"写下这周能推动「{goal or right}」的一件最小的事",
+             "tradeoff": "比一次完整转岗更窄，之后更好核对"},
+        ]
+    if kind == "direction" and (from_role or to_role):
+        if english:
+            return [
+                {"option": f"Compare the recorded direction {from_role or 'not written'} → {to_role or 'not written'} with one piece of work you have actually done",
+                 "tradeoff": "Slower, but based on evidence you can check"},
+                {"option": "Name one role to test with a small sample",
+                 "tradeoff": "Faster signal, narrower than a full switch"},
+            ]
+        return [
+            {"option": f"把已记录的方向「{from_role or '未写'} → {to_role or '未写'}」和一件你真正做过的事对照",
+             "tradeoff": "慢一些，但依据是你能核对的经历"},
+            {"option": "说出一个准备用小样本去试的角色",
+             "tradeoff": "信号来得快，但窄于一次完整转行"},
+        ]
     table_en = {
         "direction": [
             {"option": "List two roles you have actually done pieces of", "tradeoff": "Slower, but based on evidence you can check"},
@@ -251,7 +461,7 @@ def _options(kind: str, english: bool) -> list:
             {"option": "Choose one search action for this week", "tradeoff": "Starts motion without pretending the search is finished"},
         ],
         "learning": [
-            {"option": "Name the task the skill must support", "tradeoff": "Avoids collecting courses with no use"},
+            {"option": "Name the task the skill or degree must support", "tradeoff": "Avoids collecting courses with no use"},
             {"option": "Study one source and produce one small sample", "tradeoff": "Slower than buying a pile of courses, easier to check"},
         ],
     }
@@ -289,12 +499,50 @@ def _options(kind: str, english: bool) -> list:
             {"option": "定一个这周的求职动作", "tradeoff": "先动起来，不假装求职已经完成"},
         ],
         "learning": [
-            {"option": "先写这项技能要支撑的那件任务", "tradeoff": "避免只收集用不上的课程"},
+            {"option": "先写这项技能或学位要支撑的那件任务", "tradeoff": "避免只收集用不上的课程"},
             {"option": "只学一个来源，并做出一个小样本", "tradeoff": "比一次买很多课慢，但更容易核对"},
         ],
     }
     table = table_en if english else table_zh
-    return table.get(kind) or table["transition"]
+    options = list(table.get(kind) or table["transition"])
+    if goal and kind not in {"transition", "direction"}:
+        if english:
+            options[0] = {
+                "option": f"{options[0]['option']}. Tie it to the goal \"{goal}\" at {progress}%.",
+                "tradeoff": options[0]["tradeoff"],
+            }
+        else:
+            options[0] = {
+                "option": f"{options[0]['option']}，并对着目标「{goal}」（{progress}%）。",
+                "tradeoff": options[0]["tradeoff"],
+            }
+    if note:
+        if english:
+            options[0]["option"] += f" Latest check-in: {note}."
+        else:
+            options[0]["option"] += f"最近一条进展：{note}。"
+    return options
+
+
+def _specific_next_step(kind, options, profile, goals, checkins, english: bool) -> str:
+    bits = _record_bits(profile, goals, checkins)
+    if kind == "transition" and (bits["from_role"] or bits["to_role"] or bits["goal"]):
+        left = bits["from_role"] or ("the current role" if english else "现在的角色")
+        right = bits["to_role"] or ("the target role" if english else "目标角色")
+        if english:
+            step = f"Write one skill from {left} that {right} can use, and one gap that is still open"
+            if bits["goal"]:
+                step += f", against the goal \"{bits['goal']}\" at {bits['progress']}%"
+            if bits["note"]:
+                step += f". The latest check-in says: {bits['note']}"
+            return step + "."
+        step = f"写下「{left}」里「{right}」用得上的一项，以及还缺的一项"
+        if bits["goal"]:
+            step += f"，对着目标「{bits['goal']}」（{bits['progress']}%）"
+        if bits["note"]:
+            step += f"。最近一条进展写着：{bits['note']}"
+        return step + "。"
+    return options[0]["option"] if options else ""
 
 
 def build_career_result(question: str, profile=None, goals=None, checkins=None,
@@ -304,9 +552,10 @@ def build_career_result(question: str, profile=None, goals=None, checkins=None,
     english = _english(locale)
     kind = classify_career_problem(question) or "none"
     known = _known_lines(profile, goals, checkins, memories, documents, english)
-    missing = _missing_lines(kind, profile, goals, documents, english)
-    options = [] if kind == "none" else _options(kind, english)
-    next_step = options[0]["option"] if options else ""
+    missing = [] if kind == "none" else _missing_lines(kind, profile, goals, documents, english)
+    options = [] if kind == "none" else _options(kind, english, profile, goals, checkins)
+    next_step = "" if kind == "none" else _specific_next_step(
+        kind, options, profile, goals, checkins, english)
     resume = next((doc.get("text") or "" for doc in documents or [] if doc.get("kind") == "resume"), "")
     jd = next((doc.get("text") or "" for doc in documents or [] if doc.get("kind") == "jd"), "")
     comparison = None
@@ -319,16 +568,21 @@ def build_career_result(question: str, profile=None, goals=None, checkins=None,
          if english else
          "联网搜索不可用。不要声称已经搜索过。")
     )
+    clarifying = ""
+    if kind == "unclear" and options:
+        clarifying = options[0]["option"]
     return {
         "problem_type": kind,
         "known": known,
         "missing": missing,
         "options": options,
         "next_step": next_step,
+        "clarifying_question": clarifying,
         "comparison": comparison,
         "search": "available" if search_available else "unavailable",
         "search_note": search_note,
         "salary_data": "unavailable",
+        "taxonomy_source": taxonomy_citation(locale),
     }
 
 
@@ -340,6 +594,8 @@ def career_prompt_block(result: dict, locale: str = "zh-CN") -> str:
         "【职业简报。只使用这些记录。不要编造公司、薪资或搜索结果。】"
     ]
     lines.append(("Problem type: " if english else "问题类型：") + result.get("problem_type", ""))
+    if result.get("clarifying_question"):
+        lines.append(("Ask this one question: " if english else "只问这一句：") + result["clarifying_question"])
     lines.append("Known:" if english else "已知：")
     lines.extend(f"- {item}" for item in result.get("known") or ["(none)" if english else "（无）"])
     lines.append("Missing:" if english else "缺少：")
@@ -348,7 +604,12 @@ def career_prompt_block(result: dict, locale: str = "zh-CN") -> str:
     for item in result.get("options") or []:
         lines.append(f"- {item.get('option')} — {item.get('tradeoff')}")
     lines.append(("Next step: " if english else "下一步：") + (result.get("next_step") or ""))
+    comparison = result.get("comparison") or {}
+    if comparison:
+        lines.append(("Missing phrases: " if english else "材料里缺的短语：") + "、".join(comparison.get("missing_from_resume") or []))
+        lines.append(comparison.get("note") or "")
     lines.append(result.get("search_note") or "")
+    lines.append(result.get("taxonomy_source") or "")
     lines.append(
         "Reply with what is known, what is missing, the options and tradeoffs, and one next step the user can track. Emotional support can be one sentence, then do the career work."
         if english else
@@ -434,40 +695,107 @@ def interview_question(locale: str = "zh-CN", index: int = 0) -> str:
     return bank[index % len(bank)]
 
 
-def interview_feedback(answer: str, locale: str = "zh-CN") -> dict:
-    """按回答本身给反馈，不调用模型，也不预测面试结果。"""
+def _answer_parts(text: str) -> dict:
+    situation = bool(re.search(
+        r"在.{1,20}时|当时|那天|项目|发现|审核|when |while |during |at the |found ",
+        text, re.I))
+    action = bool(re.search(
+        r"我.{0,16}(核对|调整|做了|写了|改了|沟通|推进|检查|整理|逐项)|"
+        r"\bI (checked|changed|wrote|asked|built|fixed|reviewed|adjusted)\b",
+        text, re.I))
+    result = bool(re.search(
+        r"最后|结果|通过|完成|因此|所以|一次通过|finally|as a result|passed|completed",
+        text, re.I))
+    return {"situation": situation, "action": action, "result": result}
+
+
+def interview_feedback(answer: str, locale: str = "zh-CN", question: str = "", role: str = "") -> dict:
+    """按回答里的情境、动作、结果和是否扣题给反馈。不预测面试结果。"""
     english = _english(locale)
     text = (answer or "").strip()
+    parts = _answer_parts(text)
     missing = []
-    if len(text) < 40:
-        missing.append(
-            "The answer is too short to check. Add the situation, what you did, and the result."
+    labels = {
+        "situation": ("situation", "情境"),
+        "action": ("the action you took", "你做的动作"),
+        "result": ("the result", "结果"),
+    }
+    present = []
+    for key, (en_label, zh_label) in labels.items():
+        if parts[key]:
+            present.append(en_label if english else zh_label)
+        else:
+            missing.append(
+                f"The answer does not yet show the {en_label}."
+                if english else
+                f"回答里还看不出{zh_label}。"
+            )
+    relevance = "unchecked"
+    question = (question or "").strip()
+    role = (role or "").strip()
+    if question or role:
+        anchors = skill_terms(question + " " + role)
+        hit = any(anchor.lower() in text.lower() for anchor in anchors if len(anchor) >= 2)
+        prompt_bits = {"请用", "一件", "真正", "做过", "说明", "为什", "什么", "考虑", "这个", "方向", "讲一", "一次", "经历", "问题"}
+        shared = set(re.findall(r"[\u4e00-\u9fff]{2}", question + role)) & set(re.findall(r"[\u4e00-\u9fff]{2}", text))
+        shared -= prompt_bits
+        experience_ask = bool(re.search(r"讲一次|一件你|tell me about a time|one thing you", question, re.I))
+        concrete = parts["situation"] and parts["action"] and parts["result"]
+        relevance = "related" if hit or shared or (experience_ask and concrete) or not (anchors or question or role) else "unclear"
+        if relevance == "unclear":
+            missing.append(
+                "The answer does not yet connect to the question or the role."
+                if english else
+                "回答还没有扣住这个问题或这个岗位。"
+            )
+    if not text:
+        clear = "There is no answer to check." if english else "没有可以核对的回答。"
+    elif parts["situation"] and parts["action"] and parts["result"]:
+        clear = (
+            "The answer shows " + ", ".join(present) + "."
             if english else
-            "回答太短，核对不了。补上情境、你做了什么、结果。"
+            "这段回答里能看到" + "、".join(present) + "。"
         )
-    if text and not re.search(r"\d", text) and "我" not in text and "I " not in text and not text.startswith("I"):
-        missing.append(
-            "No concrete action is visible yet."
+    else:
+        clear = (
+            "The answer shows " + (", ".join(present) if present else "none of the checkable parts") + "."
             if english else
-            "还看不出一个具体动作。"
+            "这段回答里能看到" + ("、".join(present) if present else "的可核对部分还不够") + "。"
         )
-    clear = (
-        "The answer can be checked against a real example."
-        if text and not missing else
-        ("The answer is not specific enough to check yet." if english else "这段回答还不够具体，核对不了。")
-    )
-    nxt = (
-        "Answer the same question again with one real example."
+    note = (
+        "This is practice feedback, not a prediction of an interview result."
         if english else
-        "用一件真事把同一个问题再答一次。"
+        "这是练习反馈，不是对面试结果的预测。"
     )
+    if relevance == "unchecked":
+        note += (
+            " Relevance was not checked because the question was not sent."
+            if english else
+            " 没有传来题目，所以这次没有核对是否扣题。"
+        )
+    if missing and (not parts["situation"] or not parts["action"] or not parts["result"]):
+        nxt = (
+            "Answer again and add the missing part: situation, action, or result."
+            if english else
+            "再答一次，补上还缺的情境、动作或结果。"
+        )
+    elif relevance == "unclear":
+        nxt = (
+            "Answer the same question again and connect the example to the role."
+            if english else
+            "用同一个例子再答一次，并说明它和这个岗位的关系。"
+        )
+    else:
+        nxt = (
+            "Keep this example, and use the same structure on the next question."
+            if english else
+            "保留这个例子，下一题也按情境、动作、结果来答。"
+        )
     return {
         "clear": clear,
+        "present": present,
         "missing": missing,
+        "relevance": relevance,
         "next_step": nxt,
-        "note": (
-            "This is practice feedback, not a prediction of an interview result."
-            if english else
-            "这是练习反馈，不是对面试结果的预测。"
-        ),
+        "note": note,
     }

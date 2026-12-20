@@ -1365,6 +1365,9 @@ class CompanionApiTests(unittest.TestCase):
         self.assertTrue(analyzed["missing"] or analyzed["known"])
         self.assertTrue(analyzed["options"])
         self.assertTrue(analyzed["next_step"])
+        self.assertIn("财务", analyzed["next_step"])
+        self.assertIn("企业数字化", analyzed["next_step"])
+        self.assertIn("写出转型第一步", analyzed["next_step"])
         self.assertEqual(analyzed["search"], "unavailable")
         self.assertIn("不要声称已经搜索过", analyzed["search_note"])
         self.assertEqual(analyzed["salary_data"], "unavailable")
@@ -1373,7 +1376,8 @@ class CompanionApiTests(unittest.TestCase):
             "question": "这份简历和职位描述差在哪",
         }).json()
         self.assertEqual(gap["problem_type"], "resume")
-        self.assertEqual(gap["comparison"]["external_taxonomy"], "unavailable")
+        self.assertEqual(gap["comparison"]["external_taxonomy"], "onet-31.1")
+        self.assertIn("O*NET 31.1", gap["comparison"]["taxonomy_source"])
         self.assertTrue(any("SQL" in item or "sql" in item.lower()
                             for item in gap["comparison"]["missing_from_resume"]))
 
@@ -1412,6 +1416,16 @@ class CompanionApiTests(unittest.TestCase):
         short = self.client.post("/api/career/interview", headers=headers, json={
             "action": "answer", "answer": "还行", "locale": "zh-CN"}).json()
         self.assertTrue(short["missing"])
+        self.assertIsNone(re.search(r"[A-Za-z]{4,}", short["clear"]))
+        concrete = self.client.post("/api/career/interview", headers=headers, json={
+            "action": "answer",
+            "locale": "zh-CN",
+            "question": started["question"],
+            "answer": "我在审核研发费用时，发现三个项目的人员工时和立项书对不上，我逐项核对后调整了分摊，最后材料一次通过。",
+        }).json()
+        self.assertIn("情境", concrete["clear"])
+        self.assertIn("结果", concrete["clear"])
+        self.assertNotIn("The answer", concrete["clear"])
         english = self.client.post("/api/career/analyze", headers=headers, json={
             "question": "I want a raise. How do I negotiate?",
             "locale": "en",

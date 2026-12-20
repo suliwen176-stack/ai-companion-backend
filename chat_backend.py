@@ -3147,6 +3147,7 @@ class CareerInterviewIn(BaseModel):
     action: str = "start"
     role: str = ""
     answer: str = ""
+    question: str = ""
     index: int = 0
     locale: Optional[str] = None
 
@@ -3235,7 +3236,7 @@ def career_interview(req: CareerInterviewIn, request: Request):
     user = require_user(request)
     locale = _viewer_locale(request, user, req.locale or "")
     if req.action == "answer":
-        feedback = interview_feedback(req.answer, locale)
+        feedback = interview_feedback(req.answer, locale, req.question, req.role)
         feedback["status"] = "success"
         feedback["locale"] = locale
         return feedback
