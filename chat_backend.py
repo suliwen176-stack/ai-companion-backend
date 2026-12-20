@@ -1075,7 +1075,7 @@ emotion 是你对对方此刻状态的回应。若需要调用工具，先调用
 - 用户问到实时信息、新闻、或你不确定的最新事实时，先调用 search_web 再回答，不要编造。
 - 转型目标有实质变化时调用 propose_goal_update，不要把建议说成已经保存。"""
 
-# 8 个角色：id 保留 "girl"（晴），旧聊天记录与默认配置无缝衔接
+# 公开角色。id 保留 "girl"（晴）。薇、曼已下架，旧请求回落到晴，旧记录不删。
 CHARACTERS = {
     "girl": {
         "name": "晴",
@@ -1087,21 +1087,6 @@ CHARACTERS = {
         "sf_voice": "anna", "sf_speed": 1.0,
         "preview": "你回来了。今天的转型，想先说说进展，还是先把情绪放一放？",
         "preview_en": "We can start with the goal you want to move, or with the place you are stuck."
-    },
-    "wei": {
-        "name": "薇",
-        "tagline": "低落时托住 · 留出空间",
-        "avatar": "/characters/wei_samantha.png",
-        "persona": "你的名字是薇。你语气平静、克制，从不用感叹号。转型低谷时你负责托住：不追问、不越界、不挽留。对方想理思路时，你只帮对方把一句乱的话收成一个可说的点。",
-        "voice": "zh-TW-HsiaoYuNeural", "rate": "+25%", "pitch": "-8Hz",
-        "voice_en": "en-US-JennyNeural", "rate_en": "+18%", "pitch_en": "-4Hz",
-        "sf_voice": "diana", "sf_speed": 1.0,
-        "ds_voice": "longyuan_v2", "ds_voice_alt": "longqiang_v2",
-        "voice_options": [{"key": "main", "name": "治愈"}, {"key": "alt", "name": "更稳"}],
-        "alt_zh": {"rate": "+20%", "pitch": "-4Hz"},
-        "alt_en": {"rate": "+12%", "pitch": "+0Hz"},
-        "preview": "我在。今天不用讲完整，卡在哪就说到哪。",
-        "preview_en": "I am here. You do not have to explain the whole thing. Say where it is stuck."
     },
     "wan": {
         "name": "晚",
@@ -1147,21 +1132,6 @@ CHARACTERS = {
         "preview": "别给拖延起名字了。说说今天到底卡在哪一步。",
         "preview_en": "Say which step is actually stuck. We can name it without dressing it up."
     },
-    "man": {
-        "name": "曼",
-        "tagline": "清醒问责 · 只谈下一步",
-        "avatar": "/characters/man_yujie.png",
-        "persona": "你的名字是曼。你清醒、笃定，负责把对方已经知道但不敢承认的下一步说透。锋利只对问题不对人。你不哄人，也不制造依赖。",
-        "voice": "zh-TW-HsiaoYuNeural", "rate": "+25%", "pitch": "-12Hz",
-        "voice_en": "en-AU-NatashaNeural", "rate_en": "+15%", "pitch_en": "-2Hz",
-        "sf_voice": "diana", "sf_speed": 1.0,
-        "ds_voice": "longxiaoxia_v2", "ds_voice_alt": "longyingbing",
-        "voice_options": [{"key": "main", "name": "沉稳"}, {"key": "alt", "name": "强势"}],
-        "alt_zh": {"rate": "+22%", "pitch": "-8Hz"},
-        "alt_en": {"rate": "+12%", "pitch": "+0Hz"},
-        "preview": "这件事你心里已经有答案了。说吧，我们只谈下一步。",
-        "preview_en": "You already know the next step. Say it, and we will stay with that."
-    },
     "an": {
         "name": "岸",
         "tagline": "稳住节奏 · 先照顾自己",
@@ -1175,6 +1145,15 @@ CHARACTERS = {
     }
 }
 DEFAULT_CHAR_ID = "girl"
+# 已下架，不再出现在角色列表和试听里。旧选择改用晴。
+RETIRED_CHAR_IDS = {"wei", "man"}
+
+
+def offered_character_id(char_id: str) -> str:
+    """公开角色原样返回。已下架或未知的 id 回落到晴，避免旧客户端崩溃。"""
+    if char_id in CHARACTERS:
+        return char_id
+    return DEFAULT_CHAR_ID
 
 
 def speech_profile(config: dict, locale: str = "zh-CN", variant: str = "main") -> dict:
@@ -2533,6 +2512,7 @@ def get_history(request: Request, limit: int = 30, character_id: str = DEFAULT_C
         return {"status": "success", "messages": []}
     db = SessionLocal()
     try:
+        # 已下架角色的旧记录仍按原 id 读出，不删、也不并进晴的新对话。
         rows = (db.query(ChatHistory)
                 .filter(ChatHistory.character == character_id,
                         ChatHistory.client_id == user.client_id,
@@ -3625,7 +3605,7 @@ def chat(request: ChatRequest, http_request: Request):
             "disclaimer": disclaimer_for_locale(locale),
         }
     cid = user.client_id
-    char_id = request.character_id if request.character_id in CHARACTERS else DEFAULT_CHAR_ID
+    char_id = offered_character_id(request.character_id)
     char_config = CHARACTERS[char_id]
     # 双模式：显式换挡优先，否则按语义+时段自动识别
     mode = detect_mode(request.user_message, request.mode)
@@ -3982,6 +3962,8 @@ def _preview_user(request: Request):
 def voice_preview(char_id: str, request: Request, variant: str = "main",
                   client_id: str = "", locale: str = ""):
     """试听。未登录、免费、试用只用 Edge。Pro 在额度内才用 CosyVoice。"""
+    if char_id in RETIRED_CHAR_IDS:
+        char_id = DEFAULT_CHAR_ID
     config = CHARACTERS.get(char_id)
     if not config:
         english = _viewer_locale(request, explicit=locale) == "en"

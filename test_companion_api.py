@@ -414,10 +414,10 @@ class CompanionApiTests(unittest.TestCase):
                 patch.object(chat_backend.client_chat.chat.completions, "create",
                              return_value=_reply("好的")):
             free = self.client.post("/api/chat", headers=self._auth(token), json={
-                "user_message": "今天先看简历", "character_id": "wei", "voice_enabled": True})
+                "user_message": "今天先看简历", "character_id": "wan", "voice_enabled": True})
             guest_chat = self.client.post("/api/chat", headers=self._auth(guest["token"]), json={
-                "user_message": "试用也要语音", "character_id": "wei", "voice_enabled": True})
-            preview = self.client.get("/api/voice-preview/wei")
+                "user_message": "试用也要语音", "character_id": "wan", "voice_enabled": True})
+            preview = self.client.get("/api/voice-preview/wan")
             audition = self.client.post("/api/tts-audition", headers=self._auth(token), json={
                 "voice": "longyuan_v2", "text": "你好"})
             clone = self.client.post("/api/voice-clone", headers=self._auth(token), json={
@@ -445,6 +445,12 @@ class CompanionApiTests(unittest.TestCase):
         token = registered.json()["token"]
         client_id = registered.json()["client_id"]
         self._grant_pro(client_id)
+        db = chat_backend.SessionLocal()
+        try:
+            db.add(chat_backend.VoiceProfile(client_id=client_id, voice_id="clone-test"))
+            db.commit()
+        finally:
+            db.close()
         previous = os.environ.get("PRO_TTS_CHAR_LIMIT")
         os.environ["PRO_TTS_CHAR_LIMIT"] = "2"
         try:
@@ -454,7 +460,8 @@ class CompanionApiTests(unittest.TestCase):
                     patch.object(chat_backend.client_chat.chat.completions, "create",
                                  return_value=_reply("好的")):
                 under = self.client.post("/api/chat", headers=self._auth(token), json={
-                    "user_message": "先说两个字", "character_id": "wei", "voice_enabled": True})
+                    "user_message": "先说两个字", "character_id": "wan",
+                    "voice_enabled": True, "cloned_voice": True})
             self.assertEqual(ds_calls, ["好的"])
             self.assertEqual(sf_calls, [])
             voice = under.json()["voice"]
@@ -472,7 +479,8 @@ class CompanionApiTests(unittest.TestCase):
                     patch.object(chat_backend.client_chat.chat.completions, "create",
                                  return_value=_reply("再看一下")):
                 over = self.client.post("/api/chat", headers=self._auth(token), json={
-                    "user_message": "这句更长", "character_id": "wei", "voice_enabled": True})
+                    "user_message": "这句更长", "character_id": "wan",
+                    "voice_enabled": True, "cloned_voice": True})
         finally:
             if previous is None:
                 os.environ.pop("PRO_TTS_CHAR_LIMIT", None)
@@ -738,17 +746,16 @@ class CompanionApiTests(unittest.TestCase):
         self.assertIn("不会自动停扣", zh_delete.json()["billing_note"])
 
         voices = self.client.get("/api/characters?locale=en").json()
+        offered = [person["id"] for person in voices["characters"]]
+        self.assertEqual(offered, ["girl", "wan", "tong", "chen", "shuang", "an"])
+        self.assertNotIn("wei", offered)
+        self.assertNotIn("man", offered)
         names = [opt["name"] for person in voices["characters"]
                  for opt in person.get("voice_options") or []]
-        self.assertIn("Gentle", names)
-        self.assertIn("Steadier", names)
-        self.assertNotIn("治愈", names)
         self.assertNotIn("Vivid", names)
         self.assertNotIn("风情", names)
-        voices_zh = self.client.get("/api/characters?locale=zh-CN").json()
-        names_zh = [opt["name"] for person in voices_zh["characters"]
-                    for opt in person.get("voice_options") or []]
-        self.assertIn("治愈", names_zh)
+        self.assertNotIn("Gentle", names)
+        self.assertNotIn("Steadier", names)
 
     def test_locale_query_overrides_account_and_errors_follow_it(self):
         han = re.compile(r"[\u4e00-\u9fff]")
@@ -1188,8 +1195,11 @@ class CompanionApiTests(unittest.TestCase):
 
     def test_spoken_voice_follows_locale_and_stays_adult(self):
         blocked = ("Xiaoyi", "liaoning", "shaanxi", "Yunxia")
-        female = {"girl", "wei", "wan", "tong", "shuang", "man"}
+        female = {"girl", "wan", "tong", "shuang"}
         male = {"chen", "an"}
+        self.assertEqual(set(chat_backend.CHARACTERS), female | male)
+        self.assertNotIn("wei", chat_backend.CHARACTERS)
+        self.assertNotIn("man", chat_backend.CHARACTERS)
         female_zh = {"zh-CN-XiaoxiaoNeural", "zh-TW-HsiaoChenNeural", "zh-TW-HsiaoYuNeural"}
         male_zh = {"zh-CN-YunyangNeural", "zh-TW-YunJheNeural", "zh-CN-YunjianNeural"}
         for char_id, config in chat_backend.CHARACTERS.items():
@@ -1205,27 +1215,10 @@ class CompanionApiTests(unittest.TestCase):
             chat_backend.CHARACTERS["girl"]["voice_en"],
             chat_backend.CHARACTERS["chen"]["voice_en"])
         self.assertGreaterEqual(int(chat_backend.CHARACTERS["an"]["rate"].rstrip("%")), -4)
-        wei = chat_backend.CHARACTERS["wei"]
-        man = chat_backend.CHARACTERS["man"]
-        self.assertEqual(wei["voice"], "zh-TW-HsiaoYuNeural")
-        self.assertEqual(wei["rate"], "+25%")
-        self.assertEqual(wei["pitch"], "-8Hz")
-        self.assertEqual(wei["rate_en"], "+18%")
-        self.assertEqual(wei["pitch_en"], "-4Hz")
-        self.assertEqual(wei["alt_zh"]["rate"], "+20%")
-        self.assertEqual(wei["alt_en"]["rate"], "+12%")
-        self.assertEqual(wei["sf_speed"], 1.0)
-        self.assertNotIn("说话慢", wei["persona"])
-        self.assertEqual(man["voice"], "zh-TW-HsiaoYuNeural")
-        self.assertEqual(man["rate"], "+25%")
-        self.assertEqual(man["pitch"], "-12Hz")
-        self.assertEqual(man["rate_en"], "+15%")
-        self.assertEqual(man["pitch_en"], "-2Hz")
-        self.assertEqual(man["alt_zh"]["rate"], "+22%")
-        self.assertEqual(man["alt_en"]["rate"], "+12%")
-        self.assertEqual(man["sf_speed"], 1.0)
         self.assertEqual(chat_backend.CHARACTERS["girl"]["rate"], "-5%")
         self.assertEqual(chat_backend.CHARACTERS["chen"]["rate_en"], "-4%")
+        self.assertEqual(chat_backend.offered_character_id("wei"), "girl")
+        self.assertEqual(chat_backend.offered_character_id("man"), "girl")
 
         heard = []
 
@@ -1297,6 +1290,43 @@ class CompanionApiTests(unittest.TestCase):
         self.assertTrue(heard)
         self.assertTrue(all(item[1].startswith("en-") for item in heard))
         self.assertEqual(self._used_chars(registered.json()["client_id"]), 0)
+
+        old = self._register(confirm_adult=True)
+        old_headers = self._auth(old.json()["token"])
+        db = chat_backend.SessionLocal()
+        try:
+            db.add(chat_backend.ChatHistory(
+                character="wei", role="user", content="旧的薇对话还在",
+                client_id=old.json()["client_id"]))
+            db.add(chat_backend.UserMemory(
+                category="work", content="旧记忆不删", source="manual",
+                client_id=old.json()["client_id"]))
+            db.commit()
+        finally:
+            db.close()
+        history = self.client.get("/api/history?character_id=wei", headers=old_headers).json()
+        self.assertTrue(any(item["content"] == "旧的薇对话还在" for item in history["messages"]))
+        memories = self.client.get("/api/memories", headers=old_headers).json()
+        self.assertTrue(any(item["content"] == "旧记忆不删" for item in memories["memories"]))
+        with patch.object(chat_backend.client_chat.chat.completions, "create",
+                          return_value=_reply("先从卡住的那一步开始。")):
+            moved = self.client.post("/api/chat", headers=old_headers, json={
+                "user_message": "我还选着薇", "character_id": "wei", "voice_enabled": False})
+        self.assertEqual(moved.json()["status"], "success")
+        girl_history = self.client.get("/api/history?character_id=girl", headers=old_headers).json()
+        self.assertTrue(any(item["content"] == "我还选着薇" for item in girl_history["messages"]))
+        def fake_edge(text, path, voice, rate, pitch):
+            with open(path, "wb") as handle:
+                handle.write(b"d" * 1200)
+
+        with patch.object(chat_backend, "_edge_tts_save", fake_edge), \
+                patch.object(chat_backend, "_ds_tts", side_effect=AssertionError("paid tts")):
+            wei_preview = self.client.get("/api/voice-preview/wei?locale=zh-CN")
+            man_preview = self.client.get("/api/voice-preview/man?locale=en")
+        self.assertEqual(wei_preview.status_code, 200)
+        self.assertEqual(wei_preview.headers.get("x-voice-engine"), "edge")
+        self.assertEqual(man_preview.status_code, 200)
+        self.assertEqual(man_preview.headers.get("x-voice-engine"), "edge")
 
     def test_dashscope_base_stays_beijing_until_configured(self):
         previous = os.environ.pop("DASHSCOPE_HTTP_BASE", None)
