@@ -1566,6 +1566,39 @@ class CompanionApiTests(unittest.TestCase):
         self.assertNotIn("财务分析 Excel 预算", offer_prompts[0])
         self.assertNotIn("大客户经理", offer.get("next_step") or "")
 
+        next_prompts = []
+
+        def _next_job(**kwargs):
+            system = kwargs["messages"][0]["content"]
+            if "给这个职业问题分类" in system or "Classify" in system:
+                return _reply_raw('{"problem_type":"direction"}')
+            if "比较简历和职位描述" in system or "Compare the resume" in system:
+                return _reply_raw(json.dumps({
+                    "shared": [{"item": "Excel", "resume_quote": "Excel", "jd_quote": "Excel"}],
+                    "missing_from_resume": [{"item": "SQL", "jd_quote": "SQL"}],
+                    "only_in_resume": [{"item": "预算", "resume_quote": "预算"}],
+                }, ensure_ascii=False))
+            next_prompts.append(system)
+            payload = {
+                "problem_type": "direction",
+                "known": ["已上传财务简历和职位描述"],
+                "missing": ["下一份工作的方向还没写清"],
+                "options": [{"option": "先对照已上传材料写下能带走的一项技能", "tradeoff": "还不能替对方选定下一份工作"}],
+                "next_step": "今晚写下简历里能带到下一份工作的一项技能",
+                "clarifying_question": "",
+            }
+            return _reply_raw(json.dumps(payload, ensure_ascii=False))
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_next_job):
+            nxt = self.client.post("/api/career/analyze", headers=headers, json={
+                "question": "我想离职但不知道下一份做什么",
+            }).json()
+        self.assertEqual(nxt["advice_source"], "model")
+        self.assertTrue(next_prompts)
+        self.assertIn("财务分析 Excel 预算", next_prompts[0])
+        self.assertIn("企业数字化 Excel SQL 流程", next_prompts[0])
+        self.assertEqual(nxt["comparison"]["shared"], ["Excel"])
+
         interview_prompts = []
 
         def _interview(**kwargs):

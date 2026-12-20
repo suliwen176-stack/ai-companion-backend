@@ -1168,7 +1168,7 @@ def interview_feedback(answer: str, locale: str = "zh-CN", question: str = "", r
 
 
 def documents_relevant_to_question(question: str, problem_type: str = "") -> bool:
-    """只有简历、职位描述，或明确提到这些材料的转型问题，才使用已上传文件。"""
+    """简历、职位描述、方向或下一份工作的问题可以使用已上传文件。职场和 offer 问题不用。"""
     text = question or ""
     if re.search(
         r"简历|履历|职位描述|岗位描述|岗位要求|职位要求|\bjd\b|resume|job description|\bcv\b",
@@ -1177,7 +1177,14 @@ def documents_relevant_to_question(question: str, problem_type: str = "") -> boo
     ):
         return True
     kind = problem_type or ""
-    if kind in {"resume", "skill_gap"}:
+    # 加班、竞业、offer 比较不把已保存的职位描述扯进来
+    if kind in {"workplace", "salary"}:
+        return False
+    if re.search(r"加班|竞业|两个offer|两个 offer", text, re.I) and kind not in {"direction", "resume", "skill_gap"}:
+        return False
+    if kind in {"resume", "skill_gap", "direction"}:
+        return True
+    if re.search(r"下一份|做什么|适合做|不知道自己干|next job|what to do next", text, re.I):
         return True
     if kind == "transition" and re.search(r"简历|职位|材料|差距|补什么|缺什么|jd|resume|description", text, re.I):
         return True
@@ -1384,7 +1391,8 @@ _NON_EMPLOYER_STEM = re.compile(
     r"要求|评估|接触|实际|具体|提供|签署|接受|对照|核对|确认|了解|面临|需要|"
     r"涉及|计划|取决于|争取|对应|什么|以及|是否|可能|分别|至今|相关|目前|所在|"
     r"这家|那家|一家|对方|现在|当前|目标|其他|别的|任何|所有|整个|各个|"
-    r"两个|三个|这个|那个|自己|我们|他们|加入|离开|进入|选择|比较|"
+    r"两个|三个|这个|那个|自己|我们|他们|离开|选择|比较|"
+    r"劳动合同|合同|制度|规章|条例|或|和|"
     r"原|该|本|贵|你|我|但|若|先|与|在|及|的"
 )
 
@@ -1398,15 +1406,19 @@ def _named_employers(text: str) -> list:
         if placeholder:
             names.append(placeholder.group(1) + "公司")
             continue
+        # 或/和连接的是前后两段，不能把整段当成公司名
+        if re.search(r"[或和]", prefix):
+            prefix = re.split(r"[或和]", prefix)[-1]
         trimmed = re.sub(
             r"^.*(?:目前|所在|面临|需要|涉及|计划|取决于|争取|对应|什么|以及|是否|但|若|先|与|在|及|的|原|你)",
             "",
             prefix,
         )
+        # 先去掉加入/进入/去/到，再判断剩下的是不是专名
         trimmed = re.sub(r"^(?:可以|应该|建议|去|到|加入|进入|应聘|面试)+", "", trimmed)
         if not trimmed or len(trimmed) < 2 or trimmed in _GENERIC_COMPANY_STEMS:
             continue
-        if _NON_EMPLOYER_STEM.search(trimmed) or _NON_EMPLOYER_STEM.search(prefix):
+        if _NON_EMPLOYER_STEM.search(trimmed):
             continue
         names.append(trimmed + "公司")
     for match in re.finditer(r"([\u4e00-\u9fff]{2,16}有限公司)", text or ""):

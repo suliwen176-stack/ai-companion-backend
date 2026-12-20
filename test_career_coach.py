@@ -160,6 +160,26 @@ class CareerCoachTests(unittest.TestCase):
         )
         self.assertNotIn("开拓并维护重点客户", offer_prompt)
         self.assertNotIn("大客户经理", offer_prompt)
+        next_prompt = coaching_prompt(
+            {"problem_type": "direction", "known": [], "missing": [], "comparison": None,
+             "search": "unavailable", "salary_data": "unavailable", "options": [], "next_step": ""},
+            "我想离职但不知道下一份做什么",
+            "zh-CN",
+            [
+                {"kind": "resume", "filename": "resume.txt", "text": "财务核算 Excel"},
+                {"kind": "jd", "filename": "jd.txt", "text": "产品经理 需求分析"},
+            ],
+        )
+        self.assertIn("财务核算 Excel", next_prompt)
+        self.assertIn("产品经理 需求分析", next_prompt)
+        overtime_prompt = coaching_prompt(
+            {"problem_type": "workplace", "known": [], "missing": [], "comparison": None,
+             "search": "unavailable", "salary_data": "unavailable", "options": [], "next_step": ""},
+            "公司要我加班不给钱",
+            "zh-CN",
+            [{"kind": "jd", "filename": "jd.txt", "text": "产品经理 需求分析"}],
+        )
+        self.assertNotIn("产品经理 需求分析", overtime_prompt)
 
     def test_plain_text_extract_and_unsupported_type(self):
         self.assertIn("预算", extract_document_text("note.txt", "预算分析".encode()))
@@ -349,6 +369,7 @@ class CareerCoachTests(unittest.TestCase):
             "暂不签署，先要求公司提供协议全文",
             "需要评估公司对此的接受程度",
             "两个offer的具体公司",
+            "劳动合同或公司制度中关于加班的约定",
         )
         base = build_career_result("公司让我签竞业协议，我该签吗", locale="zh-CN")
         evidence = "公司让我签竞业协议，我该签吗\n2018.07-至今 某科技公司 财务专员"
@@ -378,6 +399,18 @@ class CareerCoachTests(unittest.TestCase):
             "zh-CN",
         )
         self.assertEqual(tencent["advice_source"], "unavailable")
+        joined = apply_model_coaching(
+            base,
+            '{"known":["加入腾讯公司"],"missing":[],'
+            '"options":[{"option":"先核对协议范围","tradeoff":"需要原文"}],'
+            '"next_step":"今晚把协议里的限制范围抄下来"}',
+            evidence,
+            "zh-CN",
+        )
+        self.assertEqual(joined["advice_source"], "unavailable")
+        from career_coach import _named_employers
+        self.assertEqual(_named_employers("加入腾讯公司"), ["腾讯公司"])
+        self.assertEqual(_named_employers("劳动合同或公司制度中关于加班的约定"), [])
         listed = apply_model_coaching(
             base,
             '{"known":["简历投了很多都没有回复"],"missing":["还没列出投过的岗位"],'
