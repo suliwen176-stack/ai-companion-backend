@@ -2,7 +2,10 @@
 import unittest
 
 from career_coach import (
+    apply_model_coaching,
+    apply_model_comparison,
     build_career_result,
+    career_prompt_block,
     classify_career_problem,
     compare_materials,
     extract_document_text,
@@ -245,11 +248,12 @@ class CareerCoachTests(unittest.TestCase):
             self.assertIn("不可用", item["advice_note"])
 
     def test_model_coaching_is_used_only_when_checkable(self):
-        from career_coach import apply_model_coaching, build_career_result
         base = build_career_result("领导不认可我的成绩，怎么沟通", locale="zh-CN")
         good = apply_model_coaching(base, json_text(), "领导不认可我的成绩，怎么沟通", "zh-CN")
         self.assertEqual(good["advice_source"], "model")
         self.assertIn("绩效说明", good["next_step"])
+        self.assertIn("原文核对", good["advice_note"])
+        self.assertNotIn("对比、搜索和薪资标记仍是确定性核对", good["advice_note"])
         bad = apply_model_coaching(
             base,
             '{"known":["在某不知名公司做到总监"],"missing":[],"options":[{"option":"去谈","tradeoff":"快"}],"next_step":"按市场平均年薪 80 万去要价"}',
@@ -258,7 +262,6 @@ class CareerCoachTests(unittest.TestCase):
         )
         self.assertEqual(bad["advice_source"], "unavailable")
         self.assertEqual(bad["next_step"], "")
-        from career_coach import apply_model_comparison
         rejected = apply_model_comparison(
             {},
             '{"shared":["优化内容策略"],"missing_from_resume":["职责"],"only_in_resume":[]}',
@@ -266,6 +269,46 @@ class CareerCoachTests(unittest.TestCase):
             "负责微信公众号内容运营",
         )
         self.assertIsNone(rejected)
+
+    def test_quote_backed_comparison_keeps_paraphrase_and_drops_fake_quote(self):
+        resume = "开发新客户，完成月度销售指标"
+        jd = "开拓并维护重点客户，完成业绩目标"
+        accepted = apply_model_comparison(
+            {},
+            '{"shared":[{"item":"开拓客户","resume_quote":"开发新客户","jd_quote":"开拓并维护重点客户"}],'
+            '"missing_from_resume":[],"only_in_resume":[]}',
+            resume,
+            jd,
+        )
+        self.assertEqual(accepted["shared"], ["开拓客户"])
+        self.assertEqual(accepted["missing_from_resume"], [])
+        mixed = apply_model_comparison(
+            {},
+            '{"shared":['
+            '{"item":"开拓客户","resume_quote":"开发新客户","jd_quote":"开拓并维护重点客户"},'
+            '{"item":"编造的共享项","resume_quote":"开发新客户","jd_quote":"并不存在的职位要求"}'
+            '],"missing_from_resume":[{"item":"业绩目标","jd_quote":"完成业绩目标"}],'
+            '"only_in_resume":[]}',
+            resume,
+            jd,
+        )
+        self.assertEqual(mixed["shared"], ["开拓客户"])
+        self.assertNotIn("编造的共享项", mixed["shared"])
+        self.assertEqual(mixed["missing_from_resume"], ["业绩目标"])
+
+    def test_chat_brief_omits_none_type_and_empty_coaching(self):
+        result = build_career_result(
+            "领导不认可我的成绩，怎么沟通",
+            documents=[{"kind": "resume", "filename": "resume.txt", "text": "财务分析 Excel"}],
+            locale="zh-CN",
+        )
+        block = career_prompt_block(result, "zh-CN")
+        self.assertNotIn("问题类型：none", block)
+        self.assertNotIn("缺少：", block)
+        self.assertNotIn("选项：", block)
+        self.assertNotIn("下一步：", block)
+        self.assertIn("已知：", block)
+        self.assertTrue(any("财务分析 Excel" in item for item in result["known"]))
 
 
 if __name__ == "__main__":

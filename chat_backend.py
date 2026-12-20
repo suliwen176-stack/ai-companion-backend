@@ -3158,18 +3158,22 @@ def _career_desk_result(client_id: str, question: str, locale: str) -> dict:
             return fallback
         result["problem_type"] = kind
         if resume and jd:
-            compared = client_chat.chat.completions.create(
-                model="deepseek-chat",
-                messages=[{"role": "system", "content": comparison_prompt(resume, jd, locale)}],
-                temperature=0,
-                max_tokens=500,
-            )
-            comparison = apply_model_comparison(
-                {"external_taxonomy": fallback.get("taxonomy_source") and "cited", "note": ""},
-                (compared.choices[0].message.content or "").strip(),
-                resume, jd)
-            if comparison is None:
-                return fallback
+            comparison = None
+            try:
+                compared = client_chat.chat.completions.create(
+                    model="deepseek-chat",
+                    messages=[{"role": "system", "content": comparison_prompt(resume, jd, locale)}],
+                    temperature=0,
+                    max_tokens=500,
+                )
+                comparison = apply_model_comparison(
+                    {"external_taxonomy": fallback.get("taxonomy_source") and "cited", "note": ""},
+                    (compared.choices[0].message.content or "").strip(),
+                    resume, jd)
+            except Exception as exc:
+                # 对比失败时继续写辅导，不把整次职业台退回不可用
+                print(f"[career] 材料对比不可用: {type(exc).__name__}", flush=True)
+                comparison = None
             result["comparison"] = comparison
         response = client_chat.chat.completions.create(
             model="deepseek-chat",
@@ -3329,44 +3333,62 @@ def career_interview(req: CareerInterviewIn, request: Request):
         ),
     }
     try:
+        english = locale == "en"
         if req.action == "answer":
+            prompt = (
+                "Review this interview practice answer using only the evidence. "
+                "Return JSON with clear, present, missing, relevance, next_step. "
+                "present and missing must be lists of strings. "
+                "relevance must be related, unclear, or unchecked. "
+                "Do not predict the interview result. Do not invent employers or salaries.\n"
+                if english else
+                "只用下面的证据审阅这段面试练习回答。返回 JSON，包含 clear、present、missing、relevance、next_step。"
+                "present 和 missing 必须是字符串列表。relevance 只能是 related、unclear 或 unchecked。"
+                "不要预测面试结果，不要编造公司或薪资。\n"
+            )
             response = client_chat.chat.completions.create(
                 model="deepseek-chat",
-                messages=[{"role": "system", "content": (
-                    "Review this interview practice answer using only the evidence. "
-                    "Return JSON with clear, present, missing, relevance, next_step. "
-                    "Do not predict the interview result. Do not invent employers or salaries.\n"
-                    + evidence
-                )}],
+                messages=[{"role": "system", "content": prompt + evidence}],
                 temperature=0.2,
                 max_tokens=400,
             )
             raw = (response.choices[0].message.content or "").strip()
+            raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw).strip()
             data = json.loads(raw)
             if not isinstance(data, dict) or not data.get("clear"):
                 return unavailable
             blob = json.dumps(data, ensure_ascii=False)
             if re.search(r"\d+\s*(万|元)", blob) and not re.search(r"\d+\s*(万|元)", evidence):
                 return unavailable
+            present = data.get("present")
+            missing = data.get("missing")
+            relevance = data.get("relevance")
+            data["present"] = [item for item in present if isinstance(item, str)] if isinstance(present, list) else []
+            data["missing"] = [item for item in missing if isinstance(item, str)] if isinstance(missing, list) else []
+            data["relevance"] = relevance if relevance in ("related", "unclear", "unchecked") else "unchecked"
             data["status"] = "success"
             data["locale"] = locale
             data["advice_source"] = "model"
-            data["note"] = unavailable["note"].replace("unavailable right now. ", "").replace("现在不可用。", "")
-            if locale == "en":
+            if english:
                 data["note"] = "Practice feedback only. This is not a prediction of an interview result."
             else:
                 data["note"] = "这是练习反馈，不是对面试结果的预测。"
             return data
+        prompt = (
+            "Write one interview practice question for this role, grounded in the uploaded documents. "
+            "Return JSON {\"question\": \"...\"}. Do not invent employers.\n"
+            if english else
+            "根据这个岗位和已上传材料，写一道面试练习题。只返回 JSON {\"question\": \"...\"}。不要编造公司。\n"
+        )
         response = client_chat.chat.completions.create(
             model="deepseek-chat",
-            messages=[{"role": "system", "content": (
-                "Write one interview practice question for this role, grounded in the uploaded documents. "
-                "Return JSON {\"question\": \"...\"}. Do not invent employers.\n" + evidence
-            )}],
+            messages=[{"role": "system", "content": prompt + evidence}],
             temperature=0.2,
             max_tokens=200,
         )
-        data = json.loads((response.choices[0].message.content or "").strip())
+        raw = (response.choices[0].message.content or "").strip()
+        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw).strip()
+        data = json.loads(raw)
         question = (data or {}).get("question") if isinstance(data, dict) else ""
         if not question:
             return unavailable

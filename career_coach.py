@@ -901,17 +901,26 @@ def career_prompt_block(result: dict, locale: str = "zh-CN") -> str:
         if english else
         "【职业简报。只使用这些记录。不要编造公司、薪资或搜索结果。】"
     ]
-    lines.append(("Problem type: " if english else "问题类型：") + result.get("problem_type", ""))
+    problem_type = result.get("problem_type") or ""
+    # 普通聊天没有分类结果时，不把 none 和空辅导栏写进系统提示
+    if problem_type and problem_type != "none":
+        lines.append(("Problem type: " if english else "问题类型：") + problem_type)
     if result.get("clarifying_question"):
         lines.append(("Ask this one question: " if english else "只问这一句：") + result["clarifying_question"])
     lines.append("Known:" if english else "已知：")
     lines.extend(f"- {item}" for item in result.get("known") or ["(none)" if english else "（无）"])
-    lines.append("Missing:" if english else "缺少：")
-    lines.extend(f"- {item}" for item in result.get("missing") or ["(none)" if english else "（无）"])
-    lines.append("Options:" if english else "选项：")
-    for item in result.get("options") or []:
-        lines.append(f"- {item.get('option')} — {item.get('tradeoff')}")
-    lines.append(("Next step: " if english else "下一步：") + (result.get("next_step") or ""))
+    missing = [item for item in (result.get("missing") or []) if item]
+    if missing:
+        lines.append("Missing:" if english else "缺少：")
+        lines.extend(f"- {item}" for item in missing)
+    options = result.get("options") or []
+    if options:
+        lines.append("Options:" if english else "选项：")
+        for item in options:
+            lines.append(f"- {item.get('option')} — {item.get('tradeoff')}")
+    next_step = (result.get("next_step") or "").strip()
+    if next_step:
+        lines.append(("Next step: " if english else "下一步：") + next_step)
     comparison = result.get("comparison") or {}
     if comparison:
         lines.append(("Missing phrases: " if english else "材料里缺的短语：") + "、".join(comparison.get("missing_from_resume") or []))
@@ -923,7 +932,7 @@ def career_prompt_block(result: dict, locale: str = "zh-CN") -> str:
         if english else
         "回复里写清已知、缺少、选项和代价，以及一个之后能追踪的下一步。情绪支持可以有一句，然后做职业上的事。"
     )
-    return "\n".join(lines)
+    return "\n".join(line for line in lines if line)
 
 
 def lookback_analysis(goals, checkins, locale: str = "zh-CN") -> dict:
@@ -1216,12 +1225,21 @@ def comparison_prompt(resume_text: str, jd_text: str, locale: str = "zh-CN") -> 
     payload = json.dumps({"resume": resume_text, "job_description": jd_text}, ensure_ascii=False)
     if english:
         return (
-            "Compare the resume and job description. Return JSON with shared, missing_from_resume, only_in_resume. "
-            "Each item must be a skill or duty supported by those documents. Do not invent items.\n" + payload
+            "Compare the resume and job description. Return JSON with this shape:\n"
+            '{"shared":[{"item":"...","resume_quote":"...","jd_quote":"..."}],'
+            '"missing_from_resume":[{"item":"...","jd_quote":"..."}],'
+            '"only_in_resume":[{"item":"...","resume_quote":"..."}]}\n'
+            "item may paraphrase the same skill or duty. resume_quote and jd_quote must be copied "
+            "verbatim from the matching document. Do not invent items or quotes. Do not use headings.\n"
+            + payload
         )
     return (
-        "比较简历和职位描述。只返回 JSON，键为 shared、missing_from_resume、only_in_resume。"
-        "每一项都必须是这两份材料能支持的技能或职责，不要编造。\n" + payload
+        "比较简历和职位描述。只返回 JSON，格式如下：\n"
+        '{"shared":[{"item":"...","resume_quote":"...","jd_quote":"..."}],'
+        '"missing_from_resume":[{"item":"...","jd_quote":"..."}],'
+        '"only_in_resume":[{"item":"...","resume_quote":"..."}]}\n'
+        "item 可以概括同一项技能或职责。resume_quote 和 jd_quote 必须从对应材料原文摘录。"
+        "不要编造条目或引文，不要用标题。\n" + payload
     )
 
 
@@ -1243,8 +1261,49 @@ def _comparison_item_ok(item: str, text: str) -> bool:
     return _item_supported(key, text)
 
 
+def _comparison_label_ok(item: str) -> bool:
+    """对比标签只要非空、且不是标题。概括写法靠引文核对。"""
+    key = (item or "").strip()
+    return bool(key) and key not in _REJECT_HEADINGS and key not in _HEADINGS
+
+
+def _quote_supported(quote: str, text: str) -> bool:
+    """引文必须能在对应原文里找到。允许空白差异，不允许编造。"""
+    key = (quote or "").strip()
+    raw = text or ""
+    if not key:
+        return False
+    if key.lower() in raw.lower():
+        return True
+    compact_key = re.sub(r"\s+", "", key).lower()
+    compact_raw = re.sub(r"\s+", "", raw).lower()
+    return bool(compact_key) and compact_key in compact_raw
+
+
+def _accept_comparison_entry(entry, resume_text: str, jd_text: str,
+                             need_resume: bool, need_jd: bool) -> str:
+    """接受带原文引文的条目；纯字符串仍按旧规则核对。不合格的条目丢掉。"""
+    if isinstance(entry, str):
+        item = entry.strip()
+        if need_resume and not _comparison_item_ok(item, resume_text):
+            return ""
+        if need_jd and not _comparison_item_ok(item, jd_text):
+            return ""
+        return item if _comparison_label_ok(item) else ""
+    if not isinstance(entry, dict):
+        return ""
+    item = str(entry.get("item") or "").strip()
+    if not _comparison_label_ok(item):
+        return ""
+    if need_resume and not _quote_supported(str(entry.get("resume_quote") or ""), resume_text):
+        return ""
+    if need_jd and not _quote_supported(str(entry.get("jd_quote") or ""), jd_text):
+        return ""
+    return item
+
+
 def apply_model_comparison(base: dict, raw: str, resume_text: str, jd_text: str) -> dict:
-    """模型对比只有在每一项都能被对应原文支持、且不是标题时才采用。"""
+    """核对模型对比。单条不合格就丢掉，不整份作废。没有合格条目时返回 None。"""
     text = re.sub(r"^```(?:json)?\s*|\s*```$", "", (raw or "").strip()).strip()
     try:
         data = json.loads(text)
@@ -1257,16 +1316,27 @@ def apply_model_comparison(base: dict, raw: str, resume_text: str, jd_text: str)
     extra = data.get("only_in_resume")
     if not all(isinstance(item, list) for item in (shared, missing, extra)):
         return None
-    if not all(_comparison_item_ok(str(item), resume_text) and _comparison_item_ok(str(item), jd_text) for item in shared):
-        return None
-    if not all(_comparison_item_ok(str(item), jd_text) for item in missing):
-        return None
-    if not all(_comparison_item_ok(str(item), resume_text) for item in extra):
+    kept_shared = [
+        item for item in (
+            _accept_comparison_entry(entry, resume_text, jd_text, True, True) for entry in shared
+        ) if item
+    ][:12]
+    kept_missing = [
+        item for item in (
+            _accept_comparison_entry(entry, resume_text, jd_text, False, True) for entry in missing
+        ) if item
+    ][:12]
+    kept_extra = [
+        item for item in (
+            _accept_comparison_entry(entry, resume_text, jd_text, True, False) for entry in extra
+        ) if item
+    ][:12]
+    if not (kept_shared or kept_missing or kept_extra):
         return None
     updated = dict(base or {})
-    updated["shared"] = [str(item) for item in shared][:12]
-    updated["missing_from_resume"] = [str(item) for item in missing][:12]
-    updated["only_in_resume"] = [str(item) for item in extra][:12]
+    updated["shared"] = kept_shared
+    updated["missing_from_resume"] = kept_missing
+    updated["only_in_resume"] = kept_extra
     updated["comparison_source"] = "model"
     updated["external_taxonomy"] = (base or {}).get("external_taxonomy", "unavailable")
     updated["note"] = (base or {}).get("note", "")
@@ -1337,8 +1407,9 @@ def apply_model_coaching(result: dict, raw: str, evidence: str, locale: str = "z
         updated["problem_type"] = data.get("problem_type")
     updated["advice_source"] = "model"
     updated["advice_note"] = (
-        "The coaching text was written by deepseek-chat from the question, documents, and confirmed records. Comparison, search, and salary flags stay deterministic."
+        "The coaching text was written by deepseek-chat from the question, documents, and confirmed records. "
+        "Search and salary availability flags stay deterministic. Comparison is quote-checked against the uploaded documents."
         if english else
-        "辅导文字由 deepseek-chat 根据问题、材料和已确认记录写出。对比、搜索和薪资标记仍是确定性核对。"
+        "辅导文字由 deepseek-chat 根据问题、材料和已确认记录写出。搜索和薪资是否可用的标记仍是确定性核对。对比项会对照已上传材料做原文核对。"
     )
     return updated
