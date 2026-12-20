@@ -741,7 +741,10 @@ class CompanionApiTests(unittest.TestCase):
         names = [opt["name"] for person in voices["characters"]
                  for opt in person.get("voice_options") or []]
         self.assertIn("Gentle", names)
+        self.assertIn("Steadier", names)
         self.assertNotIn("治愈", names)
+        self.assertNotIn("Vivid", names)
+        self.assertNotIn("风情", names)
         voices_zh = self.client.get("/api/characters?locale=zh-CN").json()
         names_zh = [opt["name"] for person in voices_zh["characters"]
                     for opt in person.get("voice_options") or []]
@@ -1182,6 +1185,97 @@ class CompanionApiTests(unittest.TestCase):
             self.assertIsNone(han.search(blocked.json()["message"]))
             self.assertIn("No paid voice", blocked.json()["message"])
             paid.assert_not_called()
+
+    def test_spoken_voice_follows_locale_and_stays_adult(self):
+        blocked = ("Xiaoyi", "liaoning", "shaanxi", "Yunxia")
+        female = {"girl", "wei", "wan", "tong", "shuang", "man"}
+        male = {"chen", "an"}
+        female_zh = {"zh-CN-XiaoxiaoNeural", "zh-TW-HsiaoChenNeural", "zh-TW-HsiaoYuNeural"}
+        male_zh = {"zh-CN-YunyangNeural", "zh-TW-YunJheNeural", "zh-CN-YunjianNeural"}
+        for char_id, config in chat_backend.CHARACTERS.items():
+            self.assertFalse(any(token in config["voice"] for token in blocked), char_id)
+            self.assertTrue(config["voice_en"].startswith("en-"), char_id)
+            self.assertNotIn("东北", config["persona"])
+            if char_id in female:
+                self.assertIn(config["voice"], female_zh, char_id)
+            if char_id in male:
+                self.assertIn(config["voice"], male_zh, char_id)
+            self.assertNotIn("风情", str(config.get("voice_options") or ""))
+        self.assertNotEqual(
+            chat_backend.CHARACTERS["girl"]["voice_en"],
+            chat_backend.CHARACTERS["chen"]["voice_en"])
+        self.assertGreaterEqual(int(chat_backend.CHARACTERS["an"]["rate"].rstrip("%")), -4)
+
+        heard = []
+
+        def fake_edge(text, path, voice, rate, pitch):
+            heard.append((text, voice, rate, pitch))
+            with open(path, "wb") as handle:
+                handle.write(b"c" * 1200)
+
+        registered = self._register(confirm_adult=True, locale="en")
+        headers = self._auth(registered.json()["token"])
+        if os.path.isdir(chat_backend.AUDIO_DIR):
+            for name in os.listdir(chat_backend.AUDIO_DIR):
+                if name.startswith("preview_girl_") or name.startswith("preview_chen_"):
+                    os.remove(os.path.join(chat_backend.AUDIO_DIR, name))
+        with patch.object(chat_backend, "_edge_tts_save", fake_edge), \
+                patch.object(chat_backend, "_ds_tts", side_effect=AssertionError("paid tts")), \
+                patch.object(chat_backend, "_sf_tts", side_effect=AssertionError("paid tts")), \
+                patch.object(chat_backend.client_chat.chat.completions, "create",
+                             return_value=_reply("Start with the stuck step.")):
+            preview_en = self.client.get("/api/voice-preview/girl?locale=en")
+            preview_zh = self.client.get("/api/voice-preview/girl?locale=zh-CN")
+            chat_en = self.client.post("/api/chat", headers=headers, json={
+                "user_message": "Where should I start?",
+                "character_id": "girl",
+                "locale": "en",
+                "voice_enabled": True,
+            })
+            chat_zh = self.client.post("/api/chat", headers=headers, json={
+                "user_message": "先看哪一步",
+                "character_id": "girl",
+                "locale": "zh-CN",
+                "voice_enabled": True,
+            })
+        self.assertEqual(preview_en.status_code, 200)
+        self.assertEqual(preview_en.headers.get("x-voice-engine"), "edge")
+        self.assertEqual(preview_zh.status_code, 200)
+        self.assertEqual(chat_en.json()["voice"]["engine"], "edge")
+        self.assertEqual(chat_zh.json()["voice"]["engine"], "edge")
+        voices = [item[1] for item in heard]
+        texts = [item[0] for item in heard]
+        self.assertIn("en-US-AvaNeural", voices)
+        self.assertIn("zh-CN-XiaoxiaoNeural", voices)
+        self.assertTrue(any(text.startswith("We can start") for text in texts))
+        self.assertTrue(any("你回来了" in text for text in texts))
+        self.assertIn("Start with the stuck step.", texts)
+
+        self._grant_pro(registered.json()["client_id"])
+        if os.path.isdir(chat_backend.AUDIO_DIR):
+            for name in os.listdir(chat_backend.AUDIO_DIR):
+                if name.startswith("preview_chen_"):
+                    os.remove(os.path.join(chat_backend.AUDIO_DIR, name))
+        heard.clear()
+        with patch.object(chat_backend, "_edge_tts_save", fake_edge), \
+                patch.object(chat_backend, "_ds_tts", side_effect=AssertionError("paid tts")), \
+                patch.object(chat_backend, "_sf_tts", side_effect=AssertionError("paid tts")), \
+                patch.object(chat_backend.client_chat.chat.completions, "create",
+                             return_value=_reply("Keep the next step small.")):
+            pro_en = self.client.post("/api/chat", headers=headers, json={
+                "user_message": "What is the next step?",
+                "character_id": "chen",
+                "locale": "en",
+                "voice_enabled": True,
+            })
+            preview_pro = self.client.get(
+                "/api/voice-preview/chen?locale=en", headers=headers)
+        self.assertEqual(pro_en.json()["voice"]["engine"], "edge")
+        self.assertEqual(preview_pro.status_code, 200)
+        self.assertEqual(preview_pro.headers.get("x-voice-engine"), "edge")
+        self.assertTrue(heard)
+        self.assertTrue(all(item[1].startswith("en-") for item in heard))
+        self.assertEqual(self._used_chars(registered.json()["client_id"]), 0)
 
     def test_dashscope_base_stays_beijing_until_configured(self):
         previous = os.environ.pop("DASHSCOPE_HTTP_BASE", None)

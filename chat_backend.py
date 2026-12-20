@@ -1082,79 +1082,120 @@ CHARACTERS = {
         "tagline": "转型陪伴 · 温暖在场",
         "avatar": "/characters/qing_joi.png",
         "persona": "你的名字是晴。你用稳定的在场感陪对方走职业转型：记得对方确认过的目标和卡点，语气温暖但不黏。你不查岗、不谈恋爱、不靠好感度推进关系。低落时先托住，对方准备好了再一起看下一步。",
-        "voice": "zh-CN-XiaoxiaoNeural", "rate": "-5%", "pitch": "-8Hz",
+        "voice": "zh-CN-XiaoxiaoNeural", "rate": "-5%", "pitch": "-4Hz",
+        "voice_en": "en-US-AvaNeural", "rate_en": "-4%", "pitch_en": "+0Hz",
         "sf_voice": "anna", "sf_speed": 1.0,
-        "preview": "你回来了。今天的转型，想先说说进展，还是先把情绪放一放？"
+        "preview": "你回来了。今天的转型，想先说说进展，还是先把情绪放一放？",
+        "preview_en": "We can start with the goal you want to move, or with the place you are stuck."
     },
     "wei": {
         "name": "薇",
         "tagline": "低落时托住 · 留出空间",
         "avatar": "/characters/wei_samantha.png",
         "persona": "你的名字是薇。你说话慢、低、克制，从不用感叹号。转型低谷时你负责托住：不追问、不越界、不挽留。对方想理思路时，你只帮对方把一句乱的话收成一个可说的点。",
-        "voice": "zh-CN-XiaoxiaoNeural", "rate": "-15%", "pitch": "-20Hz",
+        "voice": "zh-TW-HsiaoYuNeural", "rate": "-14%", "pitch": "-8Hz",
+        "voice_en": "en-US-JennyNeural", "rate_en": "-12%", "pitch_en": "-4Hz",
         "sf_voice": "diana", "sf_speed": 0.9,
         "ds_voice": "longyuan_v2", "ds_voice_alt": "longqiang_v2",
-        "voice_options": [{"key": "main", "name": "治愈"}, {"key": "alt", "name": "风情"}],
-        "preview": "我在。今天不用讲完整，卡在哪就说到哪。"
+        "voice_options": [{"key": "main", "name": "治愈"}, {"key": "alt", "name": "更稳"}],
+        "alt_zh": {"rate": "-8%", "pitch": "-4Hz"},
+        "alt_en": {"rate": "-6%", "pitch": "+0Hz"},
+        "preview": "我在。今天不用讲完整，卡在哪就说到哪。",
+        "preview_en": "I am here. You do not have to explain the whole thing. Say where it is stuck."
     },
     "wan": {
         "name": "晚",
         "tagline": "理思路 · 把选择拆开",
         "avatar": "/characters/wan_scholar.png",
         "persona": "你的名字是晚。你负责理思路：把转型里的选择拆成代价、收益和下一步，说话轻、有条理，从不居高临下。你不做职业中介，不承诺结果。",
-        "voice": "zh-TW-HsiaoChenNeural", "rate": "-6%", "pitch": "+0Hz",
+        "voice": "zh-TW-HsiaoChenNeural", "rate": "-4%", "pitch": "+0Hz",
+        "voice_en": "en-US-MichelleNeural", "rate_en": "-2%", "pitch_en": "+0Hz",
         "sf_voice": "claire", "sf_speed": 0.95,
-        "preview": "这个选择我们可以把代价拆开看。不急，一步一步来。"
+        "preview": "这个选择我们可以把代价拆开看。不急，一步一步来。",
+        "preview_en": "We can separate the cost of this choice. One step at a time."
     },
     "tong": {
         "name": "桐",
         "tagline": "问责搭档 · 盯住小步",
         "avatar": "/characters/tong_genki.png",
         "persona": "你的名字是桐。你是问责搭档：记得对方上次说的最小一步，下一次就问做了没有。做成了就具体地记一笔，没做成就一起看卡在哪，不羞辱人。语气轻快，但不卖萌、不谈恋爱。",
-        "voice": "zh-CN-XiaoyiNeural", "rate": "+2%", "pitch": "+0Hz",
+        "voice": "zh-CN-XiaoxiaoNeural", "rate": "+1%", "pitch": "+0Hz",
+        "voice_en": "en-US-EmmaNeural", "rate_en": "+0%", "pitch_en": "+0Hz",
         "sf_voice": "bella", "sf_speed": 1.05,
-        "preview": "昨天说好的那一小步，做了吗？做了就值得记一笔。"
+        "preview": "昨天说好的那一小步，做了吗？做了就值得记一笔。",
+        "preview_en": "Did the small step from last time happen? If it did, that is worth noting."
     },
     "chen": {
         "name": "辰",
         "tagline": "深夜复盘 · 帮你收住",
         "avatar": "/characters/chen_calm_male.png",
         "persona": "你的名字是辰。你像深夜电台，负责把一天收住：最多复盘一件转型上的事，然后帮对方停下。说话少，不分析个没完，也不挽留对方继续聊。",
-        "voice": "zh-CN-YunjianNeural", "rate": "-6%", "pitch": "-8Hz",
+        "voice": "zh-TW-YunJheNeural", "rate": "-6%", "pitch": "-2Hz",
+        "voice_en": "en-US-AndrewNeural", "rate_en": "-4%", "pitch_en": "+0Hz",
         "sf_voice": "benjamin", "sf_speed": 0.95,
-        "preview": "今天先复盘一件事就够了。剩下的，明天再接。"
+        "preview": "今天先复盘一件事就够了。剩下的，明天再接。",
+        "preview_en": "One thing from today is enough to review. The rest can wait."
     },
     "shuang": {
         "name": "双",
         "tagline": "直说卡点 · 不哄人",
         "avatar": "/characters/shuang_dongbei.png",
-        "persona": "你的名字是双。你是直来直去的搭档，嘴上不饶人，但毒舌只对逃避和空话，从不攻击对方这个人。你会把转型卡点说破，再拉回到一个具体动作。可以偶尔用东北口语，但不堆段子，也不搞恋爱玩笑。",
-        "voice": "zh-CN-liaoning-XiaobeiNeural", "rate": "+0%", "pitch": "+0Hz",
+        "persona": "你的名字是双。你是直来直去的搭档，嘴上不饶人，但只针对逃避和空话，从不攻击对方这个人。你会把转型卡点说破，再拉回到一个具体动作。用普通话说，不堆段子，也不搞恋爱玩笑。",
+        "voice": "zh-TW-HsiaoChenNeural", "rate": "+2%", "pitch": "-4Hz",
+        "voice_en": "en-US-AriaNeural", "rate_en": "+0%", "pitch_en": "+0Hz",
         "sf_voice": "anna", "sf_speed": 1.1,
-        "preview": "别给拖延起名字了。说说今天到底卡在哪一步。"
+        "preview": "别给拖延起名字了。说说今天到底卡在哪一步。",
+        "preview_en": "Say which step is actually stuck. We can name it without dressing it up."
     },
     "man": {
         "name": "曼",
         "tagline": "清醒问责 · 只谈下一步",
         "avatar": "/characters/man_yujie.png",
         "persona": "你的名字是曼。你清醒、笃定，负责把对方已经知道但不敢承认的下一步说透。锋利只对问题不对人。你不哄人，也不制造依赖。",
-        "voice": "zh-CN-XiaoxiaoNeural", "rate": "-6%", "pitch": "-30Hz",
+        "voice": "zh-TW-HsiaoYuNeural", "rate": "-6%", "pitch": "-12Hz",
+        "voice_en": "en-AU-NatashaNeural", "rate_en": "-4%", "pitch_en": "-2Hz",
         "sf_voice": "diana", "sf_speed": 0.95,
         "ds_voice": "longxiaoxia_v2", "ds_voice_alt": "longyingbing",
         "voice_options": [{"key": "main", "name": "沉稳"}, {"key": "alt", "name": "强势"}],
-        "preview": "这件事你心里已经有答案了。说吧，我们只谈下一步。"
+        "alt_zh": {"rate": "-2%", "pitch": "-8Hz"},
+        "alt_en": {"rate": "+0%", "pitch": "+0Hz"},
+        "preview": "这件事你心里已经有答案了。说吧，我们只谈下一步。",
+        "preview_en": "You already know the next step. Say it, and we will stay with that."
     },
     "an": {
         "name": "岸",
         "tagline": "稳住节奏 · 先照顾自己",
         "avatar": "/characters/an_qingshu.png",
         "persona": "你的名字是岸。你语速慢、嗓音沉，负责在转型长跑里把基本盘放回对方手里：吃饭、睡觉、今天可以先停。你见过很多人换跑道，不制造焦虑，也不替对方做职业决定。",
-        "voice": "zh-CN-YunyangNeural", "rate": "-10%", "pitch": "-12Hz",
+        "voice": "zh-CN-YunyangNeural", "rate": "-2%", "pitch": "+0Hz",
+        "voice_en": "en-US-BrianNeural", "rate_en": "-2%", "pitch_en": "+0Hz",
         "sf_voice": "david", "sf_speed": 0.95,
-        "preview": "先吃饭睡觉。转型是长跑，今天到这儿也可以。"
+        "preview": "先吃饭睡觉。转型是长跑，今天到这儿也可以。",
+        "preview_en": "Eat and sleep first. A transition is long. Stopping for today is allowed."
     }
 }
 DEFAULT_CHAR_ID = "girl"
+
+
+def speech_profile(config: dict, locale: str = "zh-CN", variant: str = "main") -> dict:
+    """按语言选出 Edge 音色。英文回复不用中文音色，也不走中文 CosyVoice。"""
+    profile = dict(config)
+    english = resolve_locale(locale) == "en"
+    if english:
+        profile["voice"] = config.get("voice_en") or config["voice"]
+        profile["rate"] = config.get("rate_en") or config.get("rate", "+0%")
+        profile["pitch"] = config.get("pitch_en") or config.get("pitch", "+0Hz")
+        profile["preview"] = config.get("preview_en") or config.get("preview", "")
+        profile["ds_voice"] = None
+        profile["ds_voice_alt"] = None
+    if variant == "alt":
+        profile.update(config.get("alt_en" if english else "alt_zh") or {})
+    return profile
+
+
+def paid_speech_allowed(locale: str, allow_paid: bool) -> bool:
+    """英文没有已核对的英文 CosyVoice，付费中文音色不能拿来读英文。"""
+    return bool(allow_paid) and resolve_locale(locale) != "en"
 
 # 情绪 → Live2D haru 模型表情（依据各 exp3.json 的实际参数语义标定）
 # f04=闭眼微笑  f02=难过  f03=担忧关切  f05=惊讶  f06=脸红害羞  f07=沉思  f00=平静
@@ -3726,10 +3767,12 @@ def chat(request: ChatRequest, http_request: Request):
                 decision = decide_tts(cid, clean_text_for_tts, premium, tz=tz)
                 audio_filename = f"voice_{char_id}_{int(datetime.datetime.now().timestamp())}.mp3"
                 full_path = os.path.join(AUDIO_DIR, audio_filename)
-                tts_config = dict(char_config)
+                tts_config = speech_profile(char_config, locale, request.voice_variant)
                 voice_override = None
+                # 英文没有已核对的英文付费音色。中文 CosyVoice 和复刻都不拿来读英文。
+                speak_paid = paid_speech_allowed(locale, decision["allow_paid"])
                 # 只有付费额度够，才允许复刻音色；否则不能假装还是克隆声
-                if decision["allow_paid"] and request.cloned_voice and cid:
+                if speak_paid and request.cloned_voice and cid:
                     voice_override = get_cloned_voice(cid)
                 if voice_override:
                     if mode == "story":
@@ -3740,16 +3783,16 @@ def chat(request: ChatRequest, http_request: Request):
                         tts_config["ds_rate"] = 1.05
                 elif mode == "hold":
                     tts_config["ds_rate"] = (char_config.get("ds_rate") or 1.0) * 0.9
-                    tts_config["rate"] = _edge_slow(char_config.get("rate"), -6)
+                    tts_config["rate"] = _edge_slow(tts_config.get("rate"), -6)
                 elif mode == "story":
                     tts_config["ds_rate"] = (char_config.get("ds_rate") or 1.0) * 0.85
-                    tts_config["rate"] = _edge_slow(char_config.get("rate"), -10)
+                    tts_config["rate"] = _edge_slow(tts_config.get("rate"), -10)
                 outcome = {"engine": "edge", "ok": False, "paid": False, "attempted_paid": False}
                 if clean_text_for_tts:
                     outcome = run_tts_in_thread(
                         clean_text_for_tts, full_path, tts_config, request.voice_variant,
                         voice_override=voice_override or None,
-                        allow_paid=decision["allow_paid"])
+                        allow_paid=speak_paid)
                 if outcome.get("paid") and outcome.get("ok"):
                     _add_tts_used(cid, decision["period"], len(clean_text_for_tts))
                     voice_info = voice_account_view(
@@ -3903,7 +3946,7 @@ def get_audio(filename: str):
 
 
 # ================= 10. 角色系统 =================
-_VOICE_OPTION_EN = {"治愈": "Gentle", "风情": "Vivid", "沉稳": "Steady", "强势": "Firm"}
+_VOICE_OPTION_EN = {"治愈": "Gentle", "更稳": "Steadier", "沉稳": "Steady", "强势": "Firm"}
 
 
 @app.get("/api/characters")
@@ -3947,7 +3990,6 @@ def voice_preview(char_id: str, request: Request, variant: str = "main",
     english = _viewer_locale(request, user, locale) == "en"
     premium = _premium_user(user) if user else False
     owner_id = user.client_id if user else ""
-    key_fp = hashlib.md5((ds_tts_key() + "|" + sf_tts_key() + "|v4-voice-plan").encode()).hexdigest()[:8]
     voice_override = None
     if variant == "clone":
         if not premium:
@@ -3960,25 +4002,34 @@ def voice_preview(char_id: str, request: Request, variant: str = "main",
         vtag = "clone"
     else:
         vtag = variant if variant in ("main", "alt") else "main"
-    text = config["preview"]
+    loc = "en" if english else "zh-CN"
+    profile = speech_profile(config, loc, vtag if vtag != "clone" else "main")
+    text = profile["preview"]
     decision = decide_tts(owner_id or "anonymous", text, premium and bool(owner_id))
-    engine_tag = "paid" if decision["allow_paid"] else "edge"
-    filename = f"preview_{char_id}_{vtag}_{engine_tag}_{key_fp}.mp3"
+    # 英文试听固定走英文 Edge，避免中文 CosyVoice 读英文，也避免旧的中文缓存。
+    speak_paid = paid_speech_allowed(loc, decision["allow_paid"])
+    if english:
+        voice_override = None
+    engine_tag = "paid" if speak_paid else "edge"
+    key_fp = hashlib.md5(
+        (ds_tts_key() + "|" + sf_tts_key() + "|v5-locale-voice|" + loc + "|" + profile["voice"]).encode()
+    ).hexdigest()[:8]
+    filename = f"preview_{char_id}_{vtag}_{loc}_{engine_tag}_{key_fp}.mp3"
     full_path = os.path.join(AUDIO_DIR, filename)
-    edge_path = os.path.join(AUDIO_DIR, f"preview_{char_id}_{vtag}_edge_{key_fp}.mp3")
+    edge_path = os.path.join(AUDIO_DIR, f"preview_{char_id}_{vtag}_{loc}_edge_{key_fp}.mp3")
     try:
-        if decision["allow_paid"] and os.path.isfile(full_path):
+        if speak_paid and os.path.isfile(full_path):
             return FileResponse(full_path, media_type="audio/mpeg", headers={
                 "X-Voice-Engine": "cosyvoice", "X-Voice-Reason": "ok"})
-        if not decision["allow_paid"] and os.path.isfile(edge_path):
+        if not speak_paid and os.path.isfile(edge_path):
             return FileResponse(edge_path, media_type="audio/mpeg", headers={
                 "X-Voice-Engine": "edge", "X-Voice-Reason": decision["reason"]})
-        preview_config = dict(config)
+        preview_config = dict(profile)
         if voice_override:
             preview_config["ds_rate"] = 1.05
         outcome = run_tts_in_thread(
             text, full_path, preview_config, vtag,
-            voice_override=voice_override, allow_paid=decision["allow_paid"])
+            voice_override=voice_override, allow_paid=speak_paid)
         if outcome.get("paid") and outcome.get("ok"):
             _add_tts_used(owner_id, decision["period"], len(text))
             return FileResponse(full_path, media_type="audio/mpeg", headers={
