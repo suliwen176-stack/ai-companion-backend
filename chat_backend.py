@@ -3240,8 +3240,10 @@ def career_interview(req: CareerInterviewIn, request: Request):
         feedback["status"] = "success"
         feedback["locale"] = locale
         return feedback
-    question = interview_question(locale, req.index)
     role = (req.role or "").strip()
+    profile, _goals = _load_goal_dicts(user.client_id)
+    question = interview_question(
+        locale, req.index, role, _career_documents(user.client_id), profile)
     return {
         "status": "success",
         "locale": locale,

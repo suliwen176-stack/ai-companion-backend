@@ -26,6 +26,13 @@ class CareerCoachTests(unittest.TestCase):
             "我该不该读研": "learning",
             "试用期被劝退了": "layoff",
             "我想出国工作": "direction",
+            "年底合同不续了，我该怎么办": "layoff",
+            "我想申请内部转岗": "transition",
+            "我想离职但不知道下一份做什么": "direction",
+            "绩效被打了低分": "workplace",
+            "我想创业": "direction",
+            "家里催我考公务员": "direction",
+            "我在公司干了八年财务，想换个赛道，但不知道自己干嘛": "transition",
         }
         self.assertEqual(classify_career_problem("工作上的事我想问问"), "unclear")
         self.assertEqual(classify_career_problem("今天吃什么"), "")
@@ -54,6 +61,24 @@ class CareerCoachTests(unittest.TestCase):
             self.assertNotIn(fragment, blob)
         empty = compare_materials("", "SQL", "en")
         self.assertIn("O*NET", empty["note"])
+        realistic = compare_materials(
+            "个人简历\n工作经历\n2018.07-至今 某科技公司 财务专员\n"
+            "1. 负责研发费用辅助账审核，核对人员工时和立项书\n"
+            "2. 使用 Excel 做预算和月度核算\n"
+            "3. 熟悉财务核算流程\n技能\nExcel、财务核算\n",
+            "岗位职责\n1.负责产品需求调研\n2.熟悉跨部门协作，推动需求落地\n"
+            "3.熟悉财务核算\n任职要求\n1. 熟悉 SQL 和数据分析\n"
+            "2. 熟练使用 Excel\n3. 有产品经理经验者优先\n",
+            "zh-CN",
+        )
+        blob = realistic["missing_from_resume"] + realistic["only_in_resume"] + realistic["shared"]
+        for junk in ("岗位职责", "1.负责产品需求调研", "2.熟悉", "工作经历",
+                     "2018.07-至今某科技公司财务专员", "审核", "使用"):
+            self.assertNotIn(junk, blob)
+        self.assertIn("财务核算", realistic["shared"])
+        self.assertTrue(any("Excel" in item or "excel" in item.lower() for item in realistic["shared"]))
+        self.assertIn("产品需求调研", realistic["missing_from_resume"])
+        self.assertIn("SQL", realistic["missing_from_resume"])
 
     def test_plain_text_extract_and_unsupported_type(self):
         self.assertIn("预算", extract_document_text("note.txt", "预算分析".encode()))
@@ -89,6 +114,20 @@ class CareerCoachTests(unittest.TestCase):
         self.assertIn("结果", concrete["clear"])
         self.assertNotIn("The answer", concrete["clear"])
         self.assertEqual(concrete["relevance"], "related")
+        weak = interview_feedback(
+            "我觉得我沟通能力比较好，也愿意学习。",
+            "zh-CN",
+            question="讲一次你和别人意见不同、最后把事情推进了的经历。",
+            role="产品经理",
+        )
+        self.assertNotIn("你做的动作", weak["present"])
+        self.assertTrue(any("动作" in item for item in weak["missing"]))
+        from career_coach import interview_question
+        asked = interview_question("zh-CN", 0, "产品经理", [
+            {"kind": "jd", "text": "负责产品需求调研，熟悉 SQL"},
+        ])
+        self.assertIn("产品经理", asked)
+        self.assertNotEqual(asked, "请用一件你真正做过的事，说明你为什么考虑这个方向。")
 
     def test_salary_result_does_not_invent_a_range(self):
         result = build_career_result("我想涨薪，怎么谈", locale="zh-CN")
@@ -116,6 +155,27 @@ class CareerCoachTests(unittest.TestCase):
         self.assertEqual(unclear["problem_type"], "unclear")
         self.assertTrue(unclear["clarifying_question"])
         self.assertTrue(unclear["next_step"])
+        salary = build_career_result(
+            "我想涨薪，怎么谈",
+            profile={"from_role": "财务", "to_role": "企业数字化"},
+            goals=[{"id": 1, "title": "写出转型第一步", "progress": 40, "status": "active"}],
+            checkins=[{"goal_id": 1, "goal_title": "写出转型第一步",
+                       "note": "还没开始，卡在不知道先学什么"}],
+            locale="zh-CN",
+        )
+        resume = build_career_result(
+            "这份简历和职位描述差在哪",
+            profile={"from_role": "财务", "to_role": "企业数字化"},
+            goals=[{"id": 1, "title": "写出转型第一步", "progress": 40, "status": "active"}],
+            checkins=[{"goal_id": 1, "goal_title": "写出转型第一步",
+                       "note": "还没开始，卡在不知道先学什么"}],
+            locale="zh-CN",
+        )
+        for item in (salary, resume):
+            blob = item["next_step"] + " ".join(opt["option"] for opt in item["options"])
+            self.assertNotIn("写出转型第一步", blob)
+            self.assertNotIn("还没开始，卡在不知道先学什么", blob)
+            self.assertIn("有限核对", item["advice_note"])
 
 
 if __name__ == "__main__":
