@@ -28,8 +28,10 @@ from sqlalchemy import UniqueConstraint, create_engine, Column, Integer, String,
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 from career_coach import (
+    apply_model_coaching,
     build_career_result,
     career_prompt_block,
+    coaching_prompt,
     extract_document_text,
     interview_feedback,
     interview_question,
@@ -3116,10 +3118,40 @@ def _career_checkins(client_id: str) -> list:
 def _career_for_turn(client_id: str, question: str, locale: str) -> dict:
     profile, goals = _load_goal_dicts(client_id)
     memories, _groups = get_all_memories(client_id)
+    documents = _career_documents(client_id)
     return build_career_result(
         question, profile, goals, _career_checkins(client_id), memories,
-        _career_documents(client_id), locale, search_available=bool(tavily_key()),
+        documents, locale, search_available=bool(tavily_key()),
     )
+
+
+def _career_desk_result(client_id: str, question: str, locale: str) -> dict:
+    """职业台先做确定性核对，再让 deepseek-chat 写辅导。模型失败或编造时退回有限核对。"""
+    result = _career_for_turn(client_id, question, locale)
+    profile, goals = _load_goal_dicts(client_id)
+    documents = _career_documents(client_id)
+    evidence = json.dumps({
+        "question": question,
+        "profile": profile,
+        "goals": goals,
+        "documents": [{"kind": doc.get("kind"), "text": (doc.get("text") or "")[:2000]} for doc in documents],
+        "known": result.get("known"),
+    }, ensure_ascii=False)
+    try:
+        response = client_chat.chat.completions.create(
+            model="deepseek-chat",
+            messages=[
+                {"role": "system", "content": coaching_prompt(result, question, locale)},
+                {"role": "user", "content": question or ""},
+            ],
+            temperature=0.2,
+            max_tokens=700,
+        )
+        raw = (response.choices[0].message.content or "").strip()
+        result = apply_model_coaching(result, raw, evidence, locale)
+    except Exception as exc:
+        print(f"[career] 模型辅导失败，改用有限核对: {type(exc).__name__}", flush=True)
+    return result
 
 
 class CareerDocumentIn(BaseModel):
@@ -3214,7 +3246,7 @@ def career_intake(req: CareerIntakeIn, request: Request):
         return saved
     user = require_user(request)
     locale = _viewer_locale(request, user, req.locale or "")
-    result = _career_for_turn(user.client_id, req.question, locale)
+    result = _career_desk_result(user.client_id, req.question, locale)
     result["status"] = "success"
     result["locale"] = locale
     result["transition"] = saved.get("transition")
@@ -3225,7 +3257,7 @@ def career_intake(req: CareerIntakeIn, request: Request):
 def analyze_career(req: CareerAnalyzeIn, request: Request):
     user = require_user(request)
     locale = _viewer_locale(request, user, req.locale or "")
-    result = _career_for_turn(user.client_id, req.question, locale)
+    result = _career_desk_result(user.client_id, req.question, locale)
     result["status"] = "success"
     result["locale"] = locale
     return result

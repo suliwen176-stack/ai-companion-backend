@@ -1351,6 +1351,36 @@ class CompanionApiTests(unittest.TestCase):
             "kind": "jd", "filename": "jd.txt",
             "text": "企业数字化 Excel SQL 流程",
         })
+        def _no_model(**kwargs):
+            raise RuntimeError("model mocked off")
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_no_model):
+            fallback = self.client.post("/api/career/analyze", headers=headers, json={
+                "question": "领导不认可我的成绩，怎么沟通",
+            }).json()
+        self.assertEqual(fallback["advice_source"], "limited_records")
+
+        def _coach(**kwargs):
+            payload = {
+                "known": ["已记录方向是财务到企业数字化"],
+                "missing": ["还没写领导要看的证据"],
+                "options": [{"option": "先写一页绩效说明", "tradeoff": "对方仍可能不认同"}],
+                "next_step": "今晚写一页绩效说明",
+            }
+            return _reply_raw(json.dumps(payload, ensure_ascii=False))
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_coach):
+            coached = self.client.post("/api/career/analyze", headers=headers, json={
+                "question": "领导不认可我的成绩，怎么沟通",
+            }).json()
+        self.assertEqual(coached["advice_source"], "model")
+        self.assertEqual(coached["next_step"], "今晚写一页绩效说明")
+        self.assertEqual(coached["options"][0]["option"], "先写一页绩效说明")
+
+        desk_guard = patch.object(
+            chat_backend.client_chat.chat.completions, "create",
+            side_effect=RuntimeError("model mocked off"))
+        desk_guard.start()
         intake = self.client.post("/api/career/intake", headers=headers, json={
             "from_role": "财务", "to_role": "企业数字化",
             "question": "我想从财务转去做企业数字化，但不知道从哪开始",
@@ -1380,6 +1410,7 @@ class CompanionApiTests(unittest.TestCase):
         self.assertIn("O*NET 31.1", gap["comparison"]["taxonomy_source"])
         self.assertTrue(any("SQL" in item or "sql" in item.lower()
                             for item in gap["comparison"]["missing_from_resume"]))
+        desk_guard.stop()
 
         captured = {}
 
@@ -1426,10 +1457,12 @@ class CompanionApiTests(unittest.TestCase):
         self.assertIn("情境", concrete["clear"])
         self.assertIn("结果", concrete["clear"])
         self.assertNotIn("The answer", concrete["clear"])
-        english = self.client.post("/api/career/analyze", headers=headers, json={
-            "question": "I want a raise. How do I negotiate?",
-            "locale": "en",
-        }).json()
+        with patch.object(chat_backend.client_chat.chat.completions, "create",
+                          side_effect=RuntimeError("model mocked off")):
+            english = self.client.post("/api/career/analyze", headers=headers, json={
+                "question": "I want a raise. How do I negotiate?",
+                "locale": "en",
+            }).json()
         self.assertEqual(english["problem_type"], "salary")
         self.assertEqual(english["locale"], "en")
         self.assertIn("Do not claim", english["search_note"])

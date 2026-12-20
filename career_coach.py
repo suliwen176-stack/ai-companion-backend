@@ -87,9 +87,10 @@ _MARKERS = (
 _HEADINGS = {
     "个人简历", "简历", "工作经历", "教育经历", "项目经历", "实习经历", "技能",
     "专业技能", "自我评价", "基本信息", "岗位职责", "任职要求", "职位描述",
-    "岗位要求", "工作内容", "职位要求", "联系方式",
+    "岗位要求", "工作内容", "职位要求", "联系方式", "教育背景", "教育经历",
+    "你将负责", "工作职责",
 }
-_WEAK_TERMS = {"审核", "使用", "推动", "核对", "完成", "进行", "相关", "优先"}
+_WEAK_TERMS = {"审核", "使用", "推动", "核对", "完成", "进行", "相关", "优先", "申报"}
 _REFERENCE = None
 
 
@@ -154,6 +155,13 @@ _INTENT_PATTERNS = (
     )),
     ("learning", (
         r"读研", r"考研", r"考证", r"备考", r"学一门", r"从哪学", r"考公务员.{0,4}(怎么|如何)",
+        r"cpa", r"注册会计师", r"acca", r"cfa",
+    )),
+    ("direction", (
+        r"应届", r"没有实习", r"无实习", r"实习经历", r"远程", r"坐班", r"居家办公",
+    )),
+    ("workplace", (
+        r"老板.{0,8}(骂|凶|批评|刁难)", r"天天骂", r"想辞职",
     )),
     ("salary", (
         r"涨薪", r"加薪", r"谈薪", r"薪资", r"工资", r"salary", r"raise",
@@ -235,6 +243,7 @@ def _strip_markers(phrase: str) -> str:
 
 def _clean_line(line: str) -> str:
     text = (line or "").strip()
+    text = re.sub(r"^[\s•·●▪◦\-\*]+", "", text)
     text = re.sub(r"^\s*(\d{1,2}[\.、\)]|[（(]\d+[）)]|[一二三四五六七八九十]+[、.])\s*", "", text)
     text = text.strip(" ：:.-")
     return text
@@ -246,6 +255,12 @@ def _is_heading_or_meta(line: str) -> bool:
     if not compact or compact in _HEADINGS or compact.rstrip("：:") in _HEADINGS:
         return True
     if re.match(r"^(姓名|电话|邮箱|手机)", compact):
+        return True
+    if re.fullmatch(r"[\u4e00-\u9fff]{1,3}(女士|先生|小姐)", compact):
+        return True
+    if re.search(r"正在招聘|诚聘|急聘", compact):
+        return True
+    if compact in {"你将负责", "岗位职责", "任职要求"}:
         return True
     if re.search(r"\d{4}[./年-]\d{1,2}", line or "") and not re.search(r"负责|熟悉|使用|审核|核算|分析", line or ""):
         return True
@@ -266,6 +281,10 @@ def _chinese_phrases(text: str) -> list:
                 piece = _strip_markers(piece)
                 piece = re.sub(r"[A-Za-z][A-Za-z0-9+#.]*", " ", piece)
                 piece = re.sub(r"\s+", "", piece)
+                tool = re.match(r"^([\u4e00-\u9fff]{2,4})完成(.+)$", piece)
+                if tool:
+                    found.append(tool.group(1))
+                    piece = tool.group(2)
                 piece = re.sub(r"(者优先|优先)$", "", piece)
                 piece = re.sub(r"^有", "", piece)
                 piece = re.sub(r"经验$", "", piece)
@@ -332,8 +351,26 @@ def _norm_skill(term: str) -> str:
     return text
 
 
+def _document_has_duty(duty: str, text: str) -> bool:
+    raw = text or ""
+    if duty == "跨部门协作":
+        return "跨部门" in raw and re.search(r"沟通|协作|协调|合作", raw) is not None
+    if duty == "税务申报":
+        return "税务" in raw and "申报" in raw
+    return False
+
+
+def _duty_key(term: str) -> str:
+    text = _norm_skill(term)
+    if "跨部门" in text and re.search(r"沟通|协作|协调|合作", text):
+        return "跨部门协作"
+    if "税务" in text and "申报" in text:
+        return "税务申报"
+    return text
+
+
 def _skills_match(left: str, right: str) -> bool:
-    a, b = _norm_skill(left), _norm_skill(right)
+    a, b = _duty_key(left), _duty_key(right)
     if not a or not b:
         return False
     if a == b:
@@ -350,8 +387,11 @@ def compare_materials(resume_text: str, jd_text: str, locale: str = "zh-CN") -> 
     resume_terms = skill_terms(resume_text)
     jd_terms = skill_terms(jd_text)
     shared = [item for item in jd_terms if any(_skills_match(item, other) for other in resume_terms)]
-    missing = [item for item in jd_terms if not any(_skills_match(item, other) for other in resume_terms)]
-    extra = [item for item in resume_terms if not any(_skills_match(item, other) for other in jd_terms)]
+    for duty in ("跨部门协作", "税务申报"):
+        if _document_has_duty(duty, resume_text) and _document_has_duty(duty, jd_text) and duty not in shared:
+            shared.append(duty)
+    missing = [item for item in jd_terms if not any(_skills_match(item, other) for other in resume_terms + shared)]
+    extra = [item for item in resume_terms if not any(_skills_match(item, other) for other in jd_terms + shared)]
     ref = _load_reference()
     taxonomy = "onet-31.1" if ref else "unavailable"
     note = taxonomy_citation(locale)
@@ -1011,3 +1051,86 @@ def interview_feedback(answer: str, locale: str = "zh-CN", question: str = "", r
         "next_step": nxt,
         "note": note,
     }
+
+
+def coaching_prompt(result: dict, question: str, locale: str = "zh-CN") -> str:
+    """给 deepseek-chat 的职业台提示。只能根据给定证据写。"""
+    english = _english(locale)
+    evidence = {
+        "question": question,
+        "problem_type": result.get("problem_type"),
+        "known": result.get("known"),
+        "missing": result.get("missing"),
+        "comparison": result.get("comparison"),
+        "search": result.get("search"),
+        "salary_data": result.get("salary_data"),
+        "fallback_options": result.get("options"),
+        "fallback_next_step": result.get("next_step"),
+    }
+    if english:
+        return (
+            "Write career coaching as one JSON object with keys known, missing, options, next_step. "
+            "options must be a list of objects with option and tradeoff. "
+            "Use only the evidence. Do not invent an employer, salary, search result, or job count. "
+            "If search is unavailable, do not say a search was done. "
+            "known and missing are lists of strings. next_step is one checkable action.\n"
+            + json.dumps(evidence, ensure_ascii=False)
+        )
+    return (
+        "只根据下面的证据，写一个 JSON 对象，键为 known、missing、options、next_step。"
+        "options 是含 option 和 tradeoff 的列表。不要编造公司、薪资、搜索结果或岗位数量。"
+        "搜索不可用时，不要说已经搜索过。known 和 missing 是字符串列表。next_step 是一件能核对的事。\n"
+        + json.dumps(evidence, ensure_ascii=False)
+    )
+
+
+def apply_model_coaching(result: dict, raw: str, evidence: str, locale: str = "zh-CN") -> dict:
+    """模型结果能核对时采用。编造或格式不对时保持有限核对。"""
+    english = _english(locale)
+    text = (raw or "").strip()
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text).strip()
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return result
+    if not isinstance(data, dict):
+        return result
+    known = data.get("known")
+    missing = data.get("missing")
+    options = data.get("options")
+    next_step = data.get("next_step")
+    if not (isinstance(known, list) and isinstance(missing, list) and isinstance(options, list)):
+        return result
+    if not isinstance(next_step, str) or not next_step.strip():
+        return result
+    clean_options = []
+    for item in options:
+        if not isinstance(item, dict) or not item.get("option") or not item.get("tradeoff"):
+            return result
+        clean_options.append({"option": str(item["option"]), "tradeoff": str(item["tradeoff"])})
+    if not clean_options:
+        return result
+    blob = json.dumps(data, ensure_ascii=False)
+    source = evidence or ""
+    if result.get("search") != "available" and re.search(r"搜索到|已经搜索|search results|I searched", blob, re.I):
+        return result
+    if re.search(r"\d+\s*(个岗位|个职位|job openings|open roles)", blob, re.I):
+        return result
+    for number in re.findall(r"\d+(?:\.\d+)?\s*(?:万|元|k|K)", blob):
+        if number not in source:
+            return result
+    for company in re.findall(r"[\u4e00-\u9fff]{2,16}公司", blob):
+        if company not in source:
+            return result
+    updated = dict(result)
+    updated["known"] = [str(item) for item in known]
+    updated["missing"] = [str(item) for item in missing]
+    updated["options"] = clean_options
+    updated["next_step"] = next_step.strip()
+    updated["advice_source"] = "model"
+    updated["advice_note"] = (
+        "The coaching text was written by deepseek-chat from the question, documents, and confirmed records. Comparison, search, and salary flags stay deterministic."
+        if english else
+        "辅导文字由 deepseek-chat 根据问题、材料和已确认记录写出。对比、搜索和薪资标记仍是确定性核对。"
+    )
+    return updated

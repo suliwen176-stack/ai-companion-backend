@@ -11,6 +11,14 @@ from career_coach import (
 )
 
 
+def json_text():
+    return (
+        '{"known":["对方说领导不认可成绩"],"missing":["还没有对方要看的证据"],'
+        '"options":[{"option":"先写一页绩效说明","tradeoff":"对方仍可能不认同"}],'
+        '"next_step":"今晚写一页绩效说明，列出结果和证据"}'
+    )
+
+
 class CareerCoachTests(unittest.TestCase):
     def test_ordinary_questions_are_classified(self):
         cases = {
@@ -33,6 +41,10 @@ class CareerCoachTests(unittest.TestCase):
             "我想创业": "direction",
             "家里催我考公务员": "direction",
             "我在公司干了八年财务，想换个赛道，但不知道自己干嘛": "transition",
+            "我想考CPA": "learning",
+            "我是应届生，没有实习经历怎么办": "direction",
+            "老板天天骂我，我想辞职又怕找不到工作": "workplace",
+            "远程工作和坐班怎么选": "direction",
         }
         self.assertEqual(classify_career_problem("工作上的事我想问问"), "unclear")
         self.assertEqual(classify_career_problem("今天吃什么"), "")
@@ -79,6 +91,28 @@ class CareerCoachTests(unittest.TestCase):
         self.assertTrue(any("Excel" in item or "excel" in item.lower() for item in realistic["shared"]))
         self.assertIn("产品需求调研", realistic["missing_from_resume"])
         self.assertIn("SQL", realistic["missing_from_resume"])
+        pair = compare_materials(
+            "工作经历\n2018.07-至今 某科技公司 财务专员\n"
+            "负责研发费用辅助账的建立与审核，核对人员工时、设备使用和材料领用，编制高新申报材料。\n"
+            "使用Excel和金蝶完成月度核算与成本分摊。\n"
+            "参与跨部门沟通，向研发部门收集立项书和工时记录。\n",
+            "岗位职责\n1. 负责产品需求调研、需求分析和产品方案设计\n"
+            "2. 推动跨部门协作，跟进研发上线\n任职要求\n"
+            "1. 3年以上产品经理经验\n2. 熟悉SQL，能够独立进行数据分析\n"
+            "3. 具备良好的沟通能力和文档能力\n",
+            "zh-CN",
+        )
+        self.assertIn("跨部门协作", pair["shared"])
+        self.assertNotIn("金蝶完成月度核算", pair["only_in_resume"])
+        tax = compare_materials(
+            "王女士\n教育背景\n• 负责税务申报、发票管理和纳税调整\n•使用用友\n",
+            "我们正在招聘税务主管\n你将负责\n统筹公司税务筹划与申报\n",
+            "zh-CN",
+        )
+        blob = tax["missing_from_resume"] + tax["only_in_resume"]
+        for junk in ("我们正在招聘税务主管", "你将负责", "王女士", "教育背景", "•负责税务申报"):
+            self.assertNotIn(junk, blob)
+        self.assertIn("税务申报", tax["shared"])
 
     def test_plain_text_extract_and_unsupported_type(self):
         self.assertIn("预算", extract_document_text("note.txt", "预算分析".encode()))
@@ -176,6 +210,21 @@ class CareerCoachTests(unittest.TestCase):
             self.assertNotIn("写出转型第一步", blob)
             self.assertNotIn("还没开始，卡在不知道先学什么", blob)
             self.assertIn("有限核对", item["advice_note"])
+
+    def test_model_coaching_is_used_only_when_checkable(self):
+        from career_coach import apply_model_coaching, build_career_result
+        base = build_career_result("领导不认可我的成绩，怎么沟通", locale="zh-CN")
+        good = apply_model_coaching(base, json_text(), "领导不认可我的成绩，怎么沟通", "zh-CN")
+        self.assertEqual(good["advice_source"], "model")
+        self.assertIn("绩效说明", good["next_step"])
+        bad = apply_model_coaching(
+            base,
+            '{"known":["在某不知名公司做到总监"],"missing":[],"options":[{"option":"去谈","tradeoff":"快"}],"next_step":"按市场平均年薪 80 万去要价"}',
+            "领导不认可我的成绩，怎么沟通",
+            "zh-CN",
+        )
+        self.assertEqual(bad["advice_source"], "limited_records")
+        self.assertEqual(bad["next_step"], base["next_step"])
 
 
 if __name__ == "__main__":
