@@ -1358,14 +1358,28 @@ class CompanionApiTests(unittest.TestCase):
             fallback = self.client.post("/api/career/analyze", headers=headers, json={
                 "question": "领导不认可我的成绩，怎么沟通",
             }).json()
-        self.assertEqual(fallback["advice_source"], "limited_records")
+        self.assertEqual(fallback["advice_source"], "unavailable")
+        self.assertEqual(fallback["options"], [])
+        self.assertEqual(fallback["next_step"], "")
+        self.assertIn("不可用", fallback["advice_note"])
 
         def _coach(**kwargs):
+            system = kwargs["messages"][0]["content"]
+            if "problem_type" in system and "Classify" in system or "给这个职业问题分类" in system:
+                return _reply_raw('{"problem_type":"workplace"}')
+            if "Compare the resume" in system or "比较简历和职位描述" in system:
+                return _reply_raw(json.dumps({
+                    "shared": ["Excel"],
+                    "missing_from_resume": ["SQL"],
+                    "only_in_resume": ["预算"],
+                }, ensure_ascii=False))
             payload = {
+                "problem_type": "workplace",
                 "known": ["已记录方向是财务到企业数字化"],
                 "missing": ["还没写领导要看的证据"],
                 "options": [{"option": "先写一页绩效说明", "tradeoff": "对方仍可能不认同"}],
                 "next_step": "今晚写一页绩效说明",
+                "clarifying_question": "",
             }
             return _reply_raw(json.dumps(payload, ensure_ascii=False))
 
@@ -1390,14 +1404,11 @@ class CompanionApiTests(unittest.TestCase):
         analyzed = self.client.post("/api/career/analyze", headers=headers, json={
             "question": "我想从财务转去做企业数字化，但不知道从哪开始",
         }).json()
-        self.assertEqual(analyzed["problem_type"], "transition")
+        self.assertEqual(analyzed["advice_source"], "unavailable")
         self.assertTrue(any("财务" in item for item in analyzed["known"]))
-        self.assertTrue(analyzed["missing"] or analyzed["known"])
-        self.assertTrue(analyzed["options"])
-        self.assertTrue(analyzed["next_step"])
-        self.assertIn("财务", analyzed["next_step"])
-        self.assertIn("企业数字化", analyzed["next_step"])
-        self.assertIn("写出转型第一步", analyzed["next_step"])
+        self.assertEqual(analyzed["options"], [])
+        self.assertEqual(analyzed["next_step"], "")
+        self.assertNotIn("方向、转岗", analyzed.get("clarifying_question") or "")
         self.assertEqual(analyzed["search"], "unavailable")
         self.assertIn("不要声称已经搜索过", analyzed["search_note"])
         self.assertEqual(analyzed["salary_data"], "unavailable")
@@ -1405,11 +1416,9 @@ class CompanionApiTests(unittest.TestCase):
         gap = self.client.post("/api/career/analyze", headers=headers, json={
             "question": "这份简历和职位描述差在哪",
         }).json()
-        self.assertEqual(gap["problem_type"], "resume")
-        self.assertEqual(gap["comparison"]["external_taxonomy"], "onet-31.1")
-        self.assertIn("O*NET 31.1", gap["comparison"]["taxonomy_source"])
-        self.assertTrue(any("SQL" in item or "sql" in item.lower()
-                            for item in gap["comparison"]["missing_from_resume"]))
+        self.assertEqual(gap["advice_source"], "unavailable")
+        self.assertIsNone(gap["comparison"])
+        self.assertTrue(any("财务分析 Excel 预算" in item for item in gap["known"]))
         desk_guard.stop()
 
         captured = {}
@@ -1434,37 +1443,33 @@ class CompanionApiTests(unittest.TestCase):
             body = chat.json()
             self.assertEqual(body["status"], "success")
             self.assertEqual(body["mode"], "push")
-            self.assertNotEqual(body["career"]["problem_type"], "none")
+            self.assertEqual(body["career"]["advice_source"], "unavailable")
+            self.assertEqual(body["career"]["options"], [])
             self.assertIn("还没开始，卡在不知道先学什么", captured["messages"][0]["content"])
             tool_names = [item["function"]["name"] for item in captured["tools"]]
             self.assertNotIn("get_weather", tool_names)
             self.assertNotIn("search_web", tool_names)
             self.assertIn("不要声称已经搜索过", captured["messages"][0]["content"])
 
-        started = self.client.post("/api/career/interview", headers=headers, json={
-            "action": "start", "role": "企业数字化", "locale": "zh-CN"}).json()
-        self.assertTrue(started["question"])
-        short = self.client.post("/api/career/interview", headers=headers, json={
-            "action": "answer", "answer": "还行", "locale": "zh-CN"}).json()
-        self.assertTrue(short["missing"])
-        self.assertIsNone(re.search(r"[A-Za-z]{4,}", short["clear"]))
-        concrete = self.client.post("/api/career/interview", headers=headers, json={
-            "action": "answer",
-            "locale": "zh-CN",
-            "question": started["question"],
-            "answer": "我在审核研发费用时，发现三个项目的人员工时和立项书对不上，我逐项核对后调整了分摊，最后材料一次通过。",
-        }).json()
-        self.assertIn("情境", concrete["clear"])
-        self.assertIn("结果", concrete["clear"])
-        self.assertNotIn("The answer", concrete["clear"])
+        with patch.object(chat_backend.client_chat.chat.completions, "create",
+                          side_effect=RuntimeError("model mocked off")):
+            started = self.client.post("/api/career/interview", headers=headers, json={
+                "action": "start", "role": "企业数字化", "locale": "zh-CN"}).json()
+            short = self.client.post("/api/career/interview", headers=headers, json={
+                "action": "answer", "answer": "还行", "locale": "zh-CN"}).json()
+        self.assertEqual(started["advice_source"], "unavailable")
+        self.assertEqual(started["question"], "")
+        self.assertEqual(short["advice_source"], "unavailable")
+        self.assertIn("不可用", short["note"])
         with patch.object(chat_backend.client_chat.chat.completions, "create",
                           side_effect=RuntimeError("model mocked off")):
             english = self.client.post("/api/career/analyze", headers=headers, json={
                 "question": "I want a raise. How do I negotiate?",
                 "locale": "en",
             }).json()
-        self.assertEqual(english["problem_type"], "salary")
+        self.assertEqual(english["advice_source"], "unavailable")
         self.assertEqual(english["locale"], "en")
+        self.assertIn("unavailable", english["advice_note"])
         self.assertIn("Do not claim", english["search_note"])
         self.assertIsNone(re.search(r"[\u4e00-\u9fff]", english["search_note"]))
         if previous_search is not None:

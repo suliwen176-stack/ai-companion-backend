@@ -213,16 +213,14 @@ class CareerCoachTests(unittest.TestCase):
                        "note": "还没开始，卡在不知道先学什么"}],
             locale="zh-CN",
         )
-        self.assertIn("财务", result["next_step"])
-        self.assertIn("企业数字化", result["next_step"])
-        self.assertIn("写出转型第一步", result["next_step"])
-        self.assertIn("40%", result["next_step"])
-        self.assertIn("还没开始，卡在不知道先学什么", result["next_step"])
-        self.assertNotEqual(result["next_step"], "把现在的角色和目标角色之间的差距写下来")
+        self.assertEqual(result["advice_source"], "unavailable")
+        self.assertEqual(result["options"], [])
+        self.assertEqual(result["next_step"], "")
+        self.assertTrue(any("财务" in item for item in result["known"]))
         unclear = build_career_result("工作上的事我想问问", locale="zh-CN")
-        self.assertEqual(unclear["problem_type"], "unclear")
-        self.assertTrue(unclear["clarifying_question"])
-        self.assertTrue(unclear["next_step"])
+        self.assertEqual(unclear["advice_source"], "unavailable")
+        self.assertEqual(unclear["options"], [])
+        self.assertEqual(unclear["clarifying_question"], "")
         salary = build_career_result(
             "我想涨薪，怎么谈",
             profile={"from_role": "财务", "to_role": "企业数字化"},
@@ -243,7 +241,8 @@ class CareerCoachTests(unittest.TestCase):
             blob = item["next_step"] + " ".join(opt["option"] for opt in item["options"])
             self.assertNotIn("写出转型第一步", blob)
             self.assertNotIn("还没开始，卡在不知道先学什么", blob)
-            self.assertIn("有限核对", item["advice_note"])
+            self.assertEqual(item["advice_source"], "unavailable")
+            self.assertIn("不可用", item["advice_note"])
 
     def test_model_coaching_is_used_only_when_checkable(self):
         from career_coach import apply_model_coaching, build_career_result
@@ -257,8 +256,16 @@ class CareerCoachTests(unittest.TestCase):
             "领导不认可我的成绩，怎么沟通",
             "zh-CN",
         )
-        self.assertEqual(bad["advice_source"], "limited_records")
-        self.assertEqual(bad["next_step"], base["next_step"])
+        self.assertEqual(bad["advice_source"], "unavailable")
+        self.assertEqual(bad["next_step"], "")
+        from career_coach import apply_model_comparison
+        rejected = apply_model_comparison(
+            {},
+            '{"shared":["优化内容策略"],"missing_from_resume":["职责"],"only_in_resume":[]}',
+            "负责公众号内容策划",
+            "负责微信公众号内容运营",
+        )
+        self.assertIsNone(rejected)
 
 
 if __name__ == "__main__":

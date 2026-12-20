@@ -86,6 +86,11 @@ _MARKERS = (
     "撰写", "输出", "跟进", "推动", "组织", "参与", "策划", "统计",
 )
 _GENERIC_CORES = {"数据", "内容", "分析", "报告", "活动", "运营", "工作", "能力", "经验", "文档"}
+_REJECT_HEADINGS = {
+    "职责", "岗位职责", "任职要求", "工作经历", "教育背景", "教育经历",
+    "资格", "资格要求", "技能", "专业技能", "职位描述", "岗位要求",
+}
+
 _HEADINGS = {
     "个人简历", "简历", "工作经历", "教育经历", "项目经历", "实习经历", "技能",
     "专业技能", "自我评价", "基本信息", "岗位职责", "任职要求", "职位描述",
@@ -860,26 +865,31 @@ def build_career_result(question: str, profile=None, goals=None, checkins=None,
          if english else
          "联网搜索不可用。不要声称已经搜索过。")
     )
-    clarifying = ""
-    if kind == "unclear" and options:
-        clarifying = options[0]["option"]
+    # 职业台在模型不可用时只返回用户自己的记录，不把固定选项当成辅导。
+    fact_lines = list(known)
+    for doc in documents or []:
+        text = (doc.get("text") or "").strip()
+        if not text:
+            continue
+        label = doc.get("kind") or "other"
+        fact_lines.append((f"{label}: " if english else f"{label}原文：") + text[:800])
     return {
-        "problem_type": kind,
-        "known": known,
-        "missing": missing,
-        "options": options,
-        "next_step": next_step,
-        "clarifying_question": clarifying,
-        "comparison": comparison,
+        "problem_type": "none",
+        "known": fact_lines,
+        "missing": [],
+        "options": [],
+        "next_step": "",
+        "clarifying_question": "",
+        "comparison": None,
         "search": "available" if search_available else "unavailable",
         "search_note": search_note,
         "salary_data": "unavailable",
         "taxonomy_source": taxonomy_citation(locale),
-        "advice_source": "limited_records",
+        "advice_source": "unavailable",
         "advice_note": (
-            "This structured result is a limited check against the question, uploaded documents, and confirmed records. It is not model-written personalized advice."
+            "Personalized analysis is unavailable right now. Only facts from your own records are shown."
             if english else
-            "这份结构化结果只根据问题、已上传材料和已确认记录做有限核对，不是模型写出的个性化建议。"
+            "个性化分析现在不可用。这里只列出你自己记录里的事实。"
         ),
     }
 
@@ -1167,16 +1177,18 @@ def coaching_prompt(result: dict, question: str, locale: str = "zh-CN", document
     }
     if english:
         return (
-            "Write career coaching as one JSON object with keys known, missing, options, next_step. "
+            "Write career coaching as one JSON object with keys problem_type, known, missing, options, next_step, clarifying_question. "
             "options must be a list of objects with option and tradeoff. "
-            "Use only the evidence. Do not invent an employer, salary, search result, or job count. "
+            "Use only the evidence, including uploaded document text. Do not invent an employer, salary, search result, or job count. "
+            "If the situation is unclear, ask one question about the user's situation. Do not ask them to pick a category. "
             "If search is unavailable, do not say a search was done. "
             "known and missing are lists of strings. next_step is one checkable action.\n"
             + json.dumps(evidence, ensure_ascii=False)
         )
     return (
-        "只根据下面的证据，写一个 JSON 对象，键为 known、missing、options、next_step。"
+        "只根据下面的证据，包括上传材料原文，写一个 JSON 对象，键为 problem_type、known、missing、options、next_step、clarifying_question。"
         "options 是含 option 和 tradeoff 的列表。不要编造公司、薪资、搜索结果或岗位数量。"
+        "情况不清时，只问一个关于对方处境的问题，不要让对方挑选分类。"
         "搜索不可用时，不要说已经搜索过。known 和 missing 是字符串列表。next_step 是一件能核对的事。\n"
         + json.dumps(evidence, ensure_ascii=False)
     )
@@ -1224,30 +1236,40 @@ def _item_supported(item: str, text: str) -> bool:
     return bool(parts) and all(part.lower() in raw.lower() for part in parts)
 
 
+def _comparison_item_ok(item: str, text: str) -> bool:
+    key = (item or "").strip()
+    if not key or key in _REJECT_HEADINGS or key in _HEADINGS:
+        return False
+    return _item_supported(key, text)
+
+
 def apply_model_comparison(base: dict, raw: str, resume_text: str, jd_text: str) -> dict:
+    """模型对比只有在每一项都能被对应原文支持、且不是标题时才采用。"""
     text = re.sub(r"^```(?:json)?\s*|\s*```$", "", (raw or "").strip()).strip()
     try:
         data = json.loads(text)
     except json.JSONDecodeError:
-        return base
+        return None
     if not isinstance(data, dict):
-        return base
+        return None
     shared = data.get("shared")
     missing = data.get("missing_from_resume")
     extra = data.get("only_in_resume")
     if not all(isinstance(item, list) for item in (shared, missing, extra)):
-        return base
-    if not all(_item_supported(str(item), resume_text) and _item_supported(str(item), jd_text) for item in shared):
-        return base
-    if not all(_item_supported(str(item), jd_text) for item in missing):
-        return base
-    if not all(_item_supported(str(item), resume_text) for item in extra):
-        return base
-    updated = dict(base)
+        return None
+    if not all(_comparison_item_ok(str(item), resume_text) and _comparison_item_ok(str(item), jd_text) for item in shared):
+        return None
+    if not all(_comparison_item_ok(str(item), jd_text) for item in missing):
+        return None
+    if not all(_comparison_item_ok(str(item), resume_text) for item in extra):
+        return None
+    updated = dict(base or {})
     updated["shared"] = [str(item) for item in shared][:12]
     updated["missing_from_resume"] = [str(item) for item in missing][:12]
     updated["only_in_resume"] = [str(item) for item in extra][:12]
     updated["comparison_source"] = "model"
+    updated["external_taxonomy"] = (base or {}).get("external_taxonomy", "unavailable")
+    updated["note"] = (base or {}).get("note", "")
     return updated
 
 
@@ -1258,8 +1280,8 @@ def apply_model_classification(question: str, raw: str) -> str:
     except json.JSONDecodeError:
         return ""
     kind = (data or {}).get("problem_type") if isinstance(data, dict) else ""
-    if kind in PROBLEM_TYPES or kind == "none":
-        return "" if kind == "none" else kind
+    if kind in PROBLEM_TYPES:
+        return kind
     return ""
 
 
@@ -1289,6 +1311,9 @@ def apply_model_coaching(result: dict, raw: str, evidence: str, locale: str = "z
         clean_options.append({"option": str(item["option"]), "tradeoff": str(item["tradeoff"])})
     if not clean_options:
         return result
+    clarifying = str(data.get("clarifying_question") or "")
+    if re.search(r"方向、转岗、技能、简历、面试、薪酬|which is this about: direction", clarifying + next_step, re.I):
+        return result
     blob = json.dumps(data, ensure_ascii=False)
     source = evidence or ""
     if result.get("search") != "available" and re.search(r"搜索到|已经搜索|search results|I searched", blob, re.I):
@@ -1306,6 +1331,10 @@ def apply_model_coaching(result: dict, raw: str, evidence: str, locale: str = "z
     updated["missing"] = [str(item) for item in missing]
     updated["options"] = clean_options
     updated["next_step"] = next_step.strip()
+    if clarifying:
+        updated["clarifying_question"] = clarifying
+    if data.get("problem_type") in PROBLEM_TYPES:
+        updated["problem_type"] = data.get("problem_type")
     updated["advice_source"] = "model"
     updated["advice_note"] = (
         "The coaching text was written by deepseek-chat from the question, documents, and confirmed records. Comparison, search, and salary flags stay deterministic."

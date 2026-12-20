@@ -3130,53 +3130,47 @@ def _career_for_turn(client_id: str, question: str, locale: str) -> dict:
 
 
 def _career_desk_result(client_id: str, question: str, locale: str) -> dict:
-    """职业台先做确定性核对，再让 deepseek-chat 写辅导。模型失败或编造时退回有限核对。"""
-    result = _career_for_turn(client_id, question, locale)
-    if result.get("problem_type") in {"none", "unclear", ""}:
-        try:
-            classified = client_chat.chat.completions.create(
-                model="deepseek-chat",
-                messages=[{"role": "system", "content": classification_prompt(question, locale)}],
-                temperature=0,
-                max_tokens=40,
-            )
-            kind = apply_model_classification(
-                question, (classified.choices[0].message.content or "").strip())
-            if kind:
-                profile, goals = _load_goal_dicts(client_id)
-                memories, _groups = get_all_memories(client_id)
-                result = build_career_result(
-                    question, profile, goals, _career_checkins(client_id), memories,
-                    _career_documents(client_id), locale, search_available=bool(tavily_key()),
-                    forced_kind=kind)
-        except Exception as exc:
-            print(f"[career] 模型分类失败: {type(exc).__name__}", flush=True)
+    """职业台让 deepseek-chat 分类、对比和写辅导。模型失败或校验不通过时只返回记录事实。"""
+    fallback = _career_for_turn(client_id, question, locale)
     profile, goals = _load_goal_dicts(client_id)
     documents = _career_documents(client_id)
     resume = next((doc.get("text") or "" for doc in documents if doc.get("kind") == "resume"), "")
     jd = next((doc.get("text") or "" for doc in documents if doc.get("kind") == "jd"), "")
-    if result.get("comparison") and resume and jd:
-        try:
+    evidence = json.dumps({
+        "question": question,
+        "profile": profile,
+        "goals": goals,
+        "checkins": _career_checkins(client_id),
+        "documents": [{"kind": doc.get("kind"), "text": (doc.get("text") or "")[:4000]} for doc in documents],
+        "known": fallback.get("known"),
+    }, ensure_ascii=False)
+    result = dict(fallback)
+    try:
+        classified = client_chat.chat.completions.create(
+            model="deepseek-chat",
+            messages=[{"role": "system", "content": classification_prompt(question, locale)}],
+            temperature=0,
+            max_tokens=80,
+        )
+        kind = apply_model_classification(
+            question, (classified.choices[0].message.content or "").strip())
+        if not kind:
+            return fallback
+        result["problem_type"] = kind
+        if resume and jd:
             compared = client_chat.chat.completions.create(
                 model="deepseek-chat",
                 messages=[{"role": "system", "content": comparison_prompt(resume, jd, locale)}],
                 temperature=0,
                 max_tokens=500,
             )
-            result["comparison"] = apply_model_comparison(
-                result["comparison"],
+            comparison = apply_model_comparison(
+                {"external_taxonomy": fallback.get("taxonomy_source") and "cited", "note": ""},
                 (compared.choices[0].message.content or "").strip(),
                 resume, jd)
-        except Exception as exc:
-            print(f"[career] 模型对比失败，改用材料核对: {type(exc).__name__}", flush=True)
-    evidence = json.dumps({
-        "question": question,
-        "profile": profile,
-        "goals": goals,
-        "documents": [{"kind": doc.get("kind"), "text": (doc.get("text") or "")[:2000]} for doc in documents],
-        "known": result.get("known"),
-    }, ensure_ascii=False)
-    try:
+            if comparison is None:
+                return fallback
+            result["comparison"] = comparison
         response = client_chat.chat.completions.create(
             model="deepseek-chat",
             messages=[
@@ -3186,11 +3180,14 @@ def _career_desk_result(client_id: str, question: str, locale: str) -> dict:
             temperature=0.2,
             max_tokens=700,
         )
-        raw = (response.choices[0].message.content or "").strip()
-        result = apply_model_coaching(result, raw, evidence, locale)
+        coached = apply_model_coaching(
+            result, (response.choices[0].message.content or "").strip(), evidence, locale)
+        if coached.get("advice_source") != "model":
+            return fallback
+        return coached
     except Exception as exc:
-        print(f"[career] 模型辅导失败，改用有限核对: {type(exc).__name__}", flush=True)
-    return result
+        print(f"[career] 模型分析不可用: {type(exc).__name__}", flush=True)
+        return fallback
 
 
 class CareerDocumentIn(BaseModel):
@@ -3306,26 +3303,88 @@ def analyze_career(req: CareerAnalyzeIn, request: Request):
 def career_interview(req: CareerInterviewIn, request: Request):
     user = require_user(request)
     locale = _viewer_locale(request, user, req.locale or "")
-    if req.action == "answer":
-        feedback = interview_feedback(req.answer, locale, req.question, req.role)
-        feedback["status"] = "success"
-        feedback["locale"] = locale
-        return feedback
     role = (req.role or "").strip()
-    profile, _goals = _load_goal_dicts(user.client_id)
-    question = interview_question(
-        locale, req.index, role, _career_documents(user.client_id), profile)
-    return {
+    documents = _career_documents(user.client_id)
+    evidence = json.dumps({
+        "role": role,
+        "question": req.question,
+        "answer": req.answer,
+        "documents": [{"kind": doc.get("kind"), "text": (doc.get("text") or "")[:2000]} for doc in documents],
+    }, ensure_ascii=False)
+    unavailable = {
         "status": "success",
         "locale": locale,
         "role": role,
-        "question": question,
+        "question": "",
+        "clear": "",
+        "present": [],
+        "missing": [],
+        "relevance": "unchecked",
+        "next_step": "",
+        "advice_source": "unavailable",
         "note": (
-            "Practice only. This is not a prediction of an interview result."
+            "Personalized interview practice is unavailable right now. This is not a prediction of an interview result."
             if locale == "en" else
-            "这是练习，不是对面试结果的预测。"
+            "面试练习的个性化分析现在不可用。这不是对面试结果的预测。"
         ),
     }
+    try:
+        if req.action == "answer":
+            response = client_chat.chat.completions.create(
+                model="deepseek-chat",
+                messages=[{"role": "system", "content": (
+                    "Review this interview practice answer using only the evidence. "
+                    "Return JSON with clear, present, missing, relevance, next_step. "
+                    "Do not predict the interview result. Do not invent employers or salaries.\n"
+                    + evidence
+                )}],
+                temperature=0.2,
+                max_tokens=400,
+            )
+            raw = (response.choices[0].message.content or "").strip()
+            data = json.loads(raw)
+            if not isinstance(data, dict) or not data.get("clear"):
+                return unavailable
+            blob = json.dumps(data, ensure_ascii=False)
+            if re.search(r"\d+\s*(万|元)", blob) and not re.search(r"\d+\s*(万|元)", evidence):
+                return unavailable
+            data["status"] = "success"
+            data["locale"] = locale
+            data["advice_source"] = "model"
+            data["note"] = unavailable["note"].replace("unavailable right now. ", "").replace("现在不可用。", "")
+            if locale == "en":
+                data["note"] = "Practice feedback only. This is not a prediction of an interview result."
+            else:
+                data["note"] = "这是练习反馈，不是对面试结果的预测。"
+            return data
+        response = client_chat.chat.completions.create(
+            model="deepseek-chat",
+            messages=[{"role": "system", "content": (
+                "Write one interview practice question for this role, grounded in the uploaded documents. "
+                "Return JSON {\"question\": \"...\"}. Do not invent employers.\n" + evidence
+            )}],
+            temperature=0.2,
+            max_tokens=200,
+        )
+        data = json.loads((response.choices[0].message.content or "").strip())
+        question = (data or {}).get("question") if isinstance(data, dict) else ""
+        if not question:
+            return unavailable
+        return {
+            "status": "success",
+            "locale": locale,
+            "role": role,
+            "question": question,
+            "advice_source": "model",
+            "note": (
+                "Practice only. This is not a prediction of an interview result."
+                if locale == "en" else
+                "这是练习，不是对面试结果的预测。"
+            ),
+        }
+    except Exception as exc:
+        print(f"[career] 面试模型不可用: {type(exc).__name__}", flush=True)
+        return unavailable
 
 
 def _best_effort_cancel_stripe(customer_id: str) -> str:
