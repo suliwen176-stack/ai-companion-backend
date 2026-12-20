@@ -1170,30 +1170,25 @@ def interview_feedback(answer: str, locale: str = "zh-CN", question: str = "", r
 
 
 def documents_relevant_to_question(question: str, problem_type: str = "") -> bool:
-    """简历、职位描述、方向或下一份工作的问题可以使用已上传文件。职场和 offer 问题不用。"""
+    """只有问题在问简历、职位描述、匹配对照或下一份工作时，才使用已上传文件。"""
     text = question or ""
-    if re.search(
-        r"简历|履历|职位描述|岗位描述|岗位要求|职位要求|\bjd\b|resume|job description|\bcv\b",
-        text,
-        re.I,
-    ):
-        return True
-    kind = problem_type or ""
     # offer 比较即使被分成 direction，也不使用已保存的职位描述
     if re.search(r"offer|录用通知", text, re.I):
         return False
     # 加班、竞业不把已保存的职位描述扯进来
+    kind = problem_type or ""
     if kind in {"workplace", "salary"}:
         return False
     if re.search(r"加班|竞业", text, re.I):
         return False
-    if kind in {"resume", "skill_gap", "direction"}:
-        return True
-    if re.search(r"下一份|做什么|适合做|不知道自己干|next job|what to do next", text, re.I):
-        return True
-    if kind == "transition":
-        return True
-    return False
+    # 泛泛的转型、技能或方向问题不挂已保存材料；要问到材料、对照或下一份才用
+    return bool(re.search(
+        r"简历|履历|职位描述|岗位描述|岗位要求|职位要求|匹配|对照|"
+        r"下一份|next job|\bjd\b|resume|job description|\bcv\b|"
+        r"\bmatch(?:ing|ed)?\b|\bcompare\b",
+        text,
+        re.I,
+    ))
 
 
 def coaching_prompt(result: dict, question: str, locale: str = "zh-CN", documents=None) -> str:

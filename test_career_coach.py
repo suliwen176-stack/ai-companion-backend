@@ -9,6 +9,7 @@ from career_coach import (
     career_prompt_block,
     classify_career_problem,
     compare_materials,
+    documents_relevant_to_question,
     extract_document_text,
     interview_feedback,
     lookback_analysis,
@@ -188,6 +189,51 @@ class CareerCoachTests(unittest.TestCase):
         )
         self.assertIn("财务核算 Excel", next_prompt)
         self.assertIn("产品经理 需求分析", next_prompt)
+        self.assertTrue(documents_relevant_to_question("我想离职但不知道下一份做什么", "direction"))
+        self.assertTrue(documents_relevant_to_question("这份简历和职位描述差在哪", "resume"))
+        self.assertTrue(documents_relevant_to_question("请对照简历和职位描述看匹配度", "resume"))
+        self.assertFalse(documents_relevant_to_question(
+            "我想转产品经理，但没有用户研究经验，怎么补", "skill_gap"))
+        self.assertFalse(documents_relevant_to_question(
+            "工作五年想换行业，但不知道往哪转", "direction"))
+        self.assertFalse(documents_relevant_to_question(
+            "我想转产品经理，但没有用户研究经验，怎么补", "transition"))
+        sales_docs = [
+            {"kind": "resume", "filename": "resume.txt", "text": "销售经验 开发新客户 维护客户关系"},
+            {"kind": "jd", "filename": "jd.txt", "text": "大客户经理 商务谈判 熟练使用CRM系统"},
+        ]
+        skill_prompt = coaching_prompt(
+            {"problem_type": "skill_gap", "known": ["已上传resume: resume.txt"], "missing": [],
+             "comparison": {"shared": ["销售经验"]}, "search": "unavailable",
+             "salary_data": "unavailable", "options": [], "next_step": ""},
+            "我想转产品经理，但没有用户研究经验，怎么补",
+            "zh-CN",
+            sales_docs,
+        )
+        self.assertNotIn("销售经验 开发新客户", skill_prompt)
+        self.assertNotIn("大客户经理", skill_prompt)
+        self.assertNotIn("resume.txt", skill_prompt)
+        self.assertNotIn("jd.txt", skill_prompt)
+        self.assertIn('"comparison": null', skill_prompt)
+        direction_prompt = coaching_prompt(
+            {"problem_type": "direction", "known": [], "missing": [], "comparison": None,
+             "search": "unavailable", "salary_data": "unavailable", "options": [], "next_step": ""},
+            "工作五年想换行业，但不知道往哪转",
+            "zh-CN",
+            sales_docs,
+        )
+        self.assertNotIn("销售经验 开发新客户", direction_prompt)
+        self.assertNotIn("熟练使用CRM系统", direction_prompt)
+        skill_known = build_career_result(
+            "我想转产品经理，但没有用户研究经验，怎么补",
+            documents=sales_docs,
+            locale="zh-CN",
+        )
+        skill_blob = " ".join(skill_known["known"])
+        self.assertNotIn("resume.txt", skill_blob)
+        self.assertNotIn("jd.txt", skill_blob)
+        self.assertNotIn("开发新客户", skill_blob)
+        self.assertIsNone(skill_known["comparison"])
         overtime_prompt = coaching_prompt(
             {"problem_type": "workplace", "known": [], "missing": [], "comparison": None,
              "search": "unavailable", "salary_data": "unavailable", "options": [], "next_step": ""},

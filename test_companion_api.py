@@ -1723,6 +1723,204 @@ class CompanionApiTests(unittest.TestCase):
         if previous_search is not None:
             os.environ["TAVILY_API_KEY"] = previous_search
 
+    def test_general_transition_does_not_attach_saved_sales_documents(self):
+        registered = self._register(locale="zh-CN")
+        headers = self._auth(registered.json()["token"])
+        self.client.post("/api/career/documents", headers=headers, json={
+            "kind": "resume", "filename": "resume.txt",
+            "text": "销售经验 开发新客户 维护客户关系 完成销售业绩目标",
+        })
+        self.client.post("/api/career/documents", headers=headers, json={
+            "kind": "jd", "filename": "jd.txt",
+            "text": "大客户经理 商务谈判与合同签订 熟练使用CRM系统",
+        })
+
+        def _desk(problem_type):
+            prompts = []
+
+            def _reply(**kwargs):
+                system = kwargs["messages"][0]["content"]
+                if "给这个职业问题分类" in system or "Classify" in system:
+                    return _reply_raw(json.dumps({"problem_type": problem_type}))
+                if "比较简历和职位描述" in system or "Compare the resume" in system:
+                    raise AssertionError("general transition should not compare saved documents")
+                prompts.append(system)
+                payload = {
+                    "problem_type": problem_type,
+                    "known": ["还没写清要补的能力"],
+                    "missing": ["可练习的具体场景还没写"],
+                    "options": [{"option": "先写下一项能练习的工作", "tradeoff": "还不能判断是否够用"}],
+                    "next_step": "今晚写下一项能练习的具体工作",
+                    "clarifying_question": "",
+                }
+                return _reply_raw(json.dumps(payload, ensure_ascii=False))
+
+            return prompts, _reply
+
+        skill_prompts, skill_reply = _desk("skill_gap")
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=skill_reply):
+            skill = self.client.post("/api/career/analyze", headers=headers, json={
+                "question": "我想转产品经理，但没有用户研究经验，怎么补",
+            }).json()
+        self.assertEqual(skill["advice_source"], "model")
+        self.assertIsNone(skill["comparison"])
+        self.assertTrue(skill_prompts)
+        self.assertNotIn("开发新客户", skill_prompts[0])
+        self.assertNotIn("大客户经理", skill_prompts[0])
+        self.assertNotIn("resume.txt", skill_prompts[0])
+        self.assertNotIn("jd.txt", skill_prompts[0])
+        self.assertFalse(any("resume.txt" in item or "jd.txt" in item for item in skill.get("known") or []))
+
+        direction_prompts, direction_reply = _desk("direction")
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=direction_reply):
+            direction = self.client.post("/api/career/analyze", headers=headers, json={
+                "question": "工作五年想换行业，但不知道往哪转",
+            }).json()
+        self.assertEqual(direction["advice_source"], "model")
+        self.assertIsNone(direction["comparison"])
+        self.assertTrue(direction_prompts)
+        self.assertNotIn("开发新客户", direction_prompts[0])
+        self.assertNotIn("熟练使用CRM系统", direction_prompts[0])
+
+        match_prompts = []
+
+        def _match(**kwargs):
+            system = kwargs["messages"][0]["content"]
+            if "给这个职业问题分类" in system or "Classify" in system:
+                return _reply_raw('{"problem_type":"resume"}')
+            if "比较简历和职位描述" in system or "Compare the resume" in system:
+                return _reply_raw(json.dumps({
+                    "shared": [{"item": "销售经验", "resume_quote": "销售经验", "jd_quote": "大客户经理"}],
+                    "missing_from_resume": [{
+                        "item": "熟练使用CRM系统",
+                        "jd_quote": "熟练使用CRM系统",
+                    }],
+                    "only_in_resume": [],
+                }, ensure_ascii=False))
+            match_prompts.append(system)
+            payload = {
+                "problem_type": "resume",
+                "known": ["已上传销售简历和大客户经理职位描述"],
+                "missing": ["简历还没写 CRM"],
+                "options": [{"option": "先对照职位描述补上 CRM 经历", "tradeoff": "还要核对原文"}],
+                "next_step": "今晚对照职位描述写下简历里缺的一项",
+                "clarifying_question": "",
+            }
+            return _reply_raw(json.dumps(payload, ensure_ascii=False))
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_match):
+            matched = self.client.post("/api/career/analyze", headers=headers, json={
+                "question": "这份简历和职位描述匹配吗",
+            }).json()
+        self.assertEqual(matched["advice_source"], "model")
+        self.assertTrue(match_prompts)
+        self.assertIn("开发新客户", match_prompts[0])
+        self.assertIn("大客户经理", match_prompts[0])
+        self.assertEqual(matched["comparison"]["shared"], ["销售经验"])
+
+    def test_english_interview_retries_chinese_then_falls_back(self):
+        registered = self._register(locale="en")
+        headers = self._auth(registered.json()["token"])
+        self.client.post("/api/career/documents", headers=headers, json={
+            "kind": "resume", "filename": "resume.txt",
+            "text": "8年科技企业财税与合规经验",
+        })
+        start_calls = {"n": 0}
+
+        def _chinese_then_english(**kwargs):
+            system = kwargs["messages"][0]["content"]
+            start_calls["n"] += 1
+            if start_calls["n"] == 1:
+                self.assertNotIn("Write strictly in English", system)
+                return _reply_raw('{"question":"你提到有8年科技企业财税与合规经验，请讲一件真事。"}')
+            self.assertIn("Write strictly in English. Do not use Chinese characters.", system)
+            return _reply_raw('{"question":"Tell me about a time you handled a compliance review."}')
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_chinese_then_english):
+            retried = self.client.post("/api/career/interview", headers=headers, json={
+                "action": "start",
+                "role": "content marketing manager",
+                "locale": "en",
+            }).json()
+        self.assertEqual(start_calls["n"], 2)
+        self.assertEqual(retried["advice_source"], "model")
+        self.assertEqual(retried["question"], "Tell me about a time you handled a compliance review.")
+        self.assertIsNone(re.search(r"[\u4e00-\u9fff]", retried["question"]))
+
+        still_chinese = {"n": 0}
+
+        def _always_chinese_question(**kwargs):
+            still_chinese["n"] += 1
+            return _reply_raw('{"question":"你提到有8年科技企业财税与合规经验，请讲一件真事。"}')
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_always_chinese_question):
+            blocked = self.client.post("/api/career/interview", headers=headers, json={
+                "action": "start",
+                "role": "content marketing manager",
+                "locale": "en",
+            }).json()
+        self.assertEqual(still_chinese["n"], 2)
+        self.assertEqual(blocked["advice_source"], "unavailable")
+        self.assertEqual(blocked["question"], "")
+        self.assertIn("unavailable", blocked["note"])
+
+        review_calls = {"n": 0}
+
+        def _chinese_then_english_review(**kwargs):
+            system = kwargs["messages"][0]["content"]
+            review_calls["n"] += 1
+            if review_calls["n"] == 1:
+                return _reply_raw(json.dumps({
+                    "clear": "回答提到了核对材料",
+                    "present": ["动作"],
+                    "missing": ["结果"],
+                    "relevance": "related",
+                    "next_step": "请补充结果再答一次",
+                }, ensure_ascii=False))
+            self.assertIn("Write strictly in English. Do not use Chinese characters.", system)
+            return _reply_raw(json.dumps({
+                "clear": "The answer named an action.",
+                "present": ["action"],
+                "missing": ["result"],
+                "relevance": "related",
+                "next_step": "Answer again and add the result.",
+            }))
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_chinese_then_english_review):
+            reviewed = self.client.post("/api/career/interview", headers=headers, json={
+                "action": "answer",
+                "question": "Tell me about a compliance review.",
+                "answer": "I checked the filing.",
+                "locale": "en",
+            }).json()
+        self.assertEqual(review_calls["n"], 2)
+        self.assertEqual(reviewed["advice_source"], "model")
+        self.assertEqual(reviewed["clear"], "The answer named an action.")
+        self.assertIsNone(re.search(r"[\u4e00-\u9fff]", json.dumps(reviewed, ensure_ascii=False)))
+
+        blocked_review = {"n": 0}
+
+        def _always_chinese_review(**kwargs):
+            blocked_review["n"] += 1
+            return _reply_raw(json.dumps({
+                "clear": "回答提到了核对材料",
+                "present": ["动作"],
+                "missing": ["结果"],
+                "relevance": "related",
+                "next_step": "请补充结果再答一次",
+            }, ensure_ascii=False))
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_always_chinese_review):
+            refused = self.client.post("/api/career/interview", headers=headers, json={
+                "action": "answer",
+                "question": "Tell me about a compliance review.",
+                "answer": "I checked the filing.",
+                "locale": "en",
+            }).json()
+        self.assertEqual(blocked_review["n"], 2)
+        self.assertEqual(refused["advice_source"], "unavailable")
+        self.assertEqual(refused["clear"], "")
+
     def test_dashscope_base_stays_beijing_until_configured(self):
         previous = os.environ.pop("DASHSCOPE_HTTP_BASE", None)
         try:

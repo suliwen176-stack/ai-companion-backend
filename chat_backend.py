@@ -3167,6 +3167,15 @@ def _career_desk_result(client_id: str, question: str, locale: str) -> dict:
                 line for line in (result.get("known") or [])
                 if not re.search(r"已上传|Uploaded |原文：|resume\.txt|jd\.txt", str(line), re.I)
             ]
+            # 无关问题的核对证据也不带已保存材料原文
+            evidence = json.dumps({
+                "question": question,
+                "profile": profile,
+                "goals": goals,
+                "checkins": _career_checkins(client_id),
+                "documents": [],
+                "known": result.get("known"),
+            }, ensure_ascii=False)
         if use_documents and resume and jd:
             comparison = None
             try:
@@ -3358,8 +3367,71 @@ def career_interview(req: CareerInterviewIn, request: Request):
             "面试练习的个性化分析现在不可用。这不是对面试结果的预测。"
         ),
     }
+    english = locale == "en"
+
+    def _has_chinese(value) -> bool:
+        return bool(re.search(r"[\u4e00-\u9fff]", json.dumps(value, ensure_ascii=False)))
+
+    def _review_once(system_prompt: str):
+        response = client_chat.chat.completions.create(
+            model="deepseek-chat",
+            messages=[{"role": "system", "content": system_prompt}],
+            temperature=0.2,
+            max_tokens=400,
+        )
+        raw = (response.choices[0].message.content or "").strip()
+        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw).strip()
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return None
+        blob = json.dumps(data, ensure_ascii=False)
+        if re.search(r"\d+\s*(万|元)", blob) and not re.search(r"\d+\s*(万|元)", evidence):
+            return None
+        present = data.get("present")
+        missing = data.get("missing")
+        relevance = data.get("relevance")
+        data["present"] = [item for item in present if isinstance(item, str)] if isinstance(present, list) else []
+        data["missing"] = [item for item in missing if isinstance(item, str)] if isinstance(missing, list) else []
+        data["relevance"] = relevance if relevance in ("related", "unclear", "unchecked") else "unchecked"
+        next_step = data.get("next_step") if isinstance(data.get("next_step"), str) else ""
+        clear = data.get("clear") if isinstance(data.get("clear"), str) else ""
+        # 模型漏写 clear 时，只要 present、missing 或 next_step 能用，就保留这次反馈
+        if not clear.strip():
+            if not (data["present"] or data["missing"] or next_step.strip()):
+                return None
+            bits = []
+            if data["present"]:
+                joiner = ", " if english else "、"
+                bits.append(("Present: " if english else "已有：") + joiner.join(data["present"]))
+            if data["missing"]:
+                joiner = ", " if english else "、"
+                bits.append(("Missing: " if english else "还缺：") + joiner.join(data["missing"]))
+            if next_step.strip():
+                bits.append(next_step.strip())
+            clear = " ".join(bits)
+        data["clear"] = address_as_user(clear, locale)
+        data["present"] = address_as_user(data["present"], locale)
+        data["missing"] = address_as_user(data["missing"], locale)
+        data["next_step"] = address_as_user(next_step, locale)
+        data["status"] = "success"
+        data["locale"] = locale
+        data["advice_source"] = "model"
+        if english:
+            data["note"] = "Practice feedback only. This is not a prediction of an interview result."
+        else:
+            data["note"] = "这是练习反馈，不是对面试结果的预测。"
+        return data
+
+    def _question_once(system_prompt: str) -> str:
+        response = client_chat.chat.completions.create(
+            model="deepseek-chat",
+            messages=[{"role": "system", "content": system_prompt}],
+            temperature=0.2,
+            max_tokens=600,
+        )
+        return parse_interview_question(response.choices[0].message.content or "")
+
     try:
-        english = locale == "en"
         if req.action == "answer":
             prompt = (
                 "Review this interview practice answer using only the evidence. "
@@ -3367,78 +3439,53 @@ def career_interview(req: CareerInterviewIn, request: Request):
                 "present and missing must be lists of strings. "
                 "relevance must be related, unclear, or unchecked. "
                 "Do not predict the interview result. Do not invent employers or salaries. "
-                "Address the reader as you. Do not write the candidate or the user. Use English punctuation in lists.\n"
+                "Address the reader as you. Do not write the candidate or the user. Use English punctuation in lists. "
+                "Write the review in English.\n"
                 if english else
                 "只用下面的证据审阅这段面试练习回答。返回 JSON，包含 clear、present、missing、relevance、next_step。"
                 "present 和 missing 必须是字符串列表。relevance 只能是 related、unclear 或 unchecked。"
                 "写给用户看的句子用「你」或不使用人称，不要写对方、用户、提问者。"
                 "不要预测面试结果，不要编造公司或薪资。\n"
             )
-            response = client_chat.chat.completions.create(
-                model="deepseek-chat",
-                messages=[{"role": "system", "content": prompt + evidence}],
-                temperature=0.2,
-                max_tokens=400,
-            )
-            raw = (response.choices[0].message.content or "").strip()
-            raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw).strip()
-            data = json.loads(raw)
-            if not isinstance(data, dict):
+            data = _review_once(prompt + evidence)
+            if not data:
                 return unavailable
-            blob = json.dumps(data, ensure_ascii=False)
-            if re.search(r"\d+\s*(万|元)", blob) and not re.search(r"\d+\s*(万|元)", evidence):
-                return unavailable
-            present = data.get("present")
-            missing = data.get("missing")
-            relevance = data.get("relevance")
-            data["present"] = [item for item in present if isinstance(item, str)] if isinstance(present, list) else []
-            data["missing"] = [item for item in missing if isinstance(item, str)] if isinstance(missing, list) else []
-            data["relevance"] = relevance if relevance in ("related", "unclear", "unchecked") else "unchecked"
-            next_step = data.get("next_step") if isinstance(data.get("next_step"), str) else ""
-            clear = data.get("clear") if isinstance(data.get("clear"), str) else ""
-            # 模型漏写 clear 时，只要 present、missing 或 next_step 能用，就保留这次反馈
-            if not clear.strip():
-                if not (data["present"] or data["missing"] or next_step.strip()):
+            if english and _has_chinese({
+                "clear": data.get("clear"),
+                "present": data.get("present"),
+                "missing": data.get("missing"),
+                "next_step": data.get("next_step"),
+            }):
+                # 英文审阅若写成中文，再明确要求用英文写一次
+                data = _review_once(
+                    "Write strictly in English. Do not use Chinese characters.\n" + prompt + evidence
+                )
+                if not data or _has_chinese({
+                    "clear": data.get("clear"),
+                    "present": data.get("present"),
+                    "missing": data.get("missing"),
+                    "next_step": data.get("next_step"),
+                }):
                     return unavailable
-                bits = []
-                if data["present"]:
-                    joiner = ", " if english else "、"
-                    bits.append(("Present: " if english else "已有：") + joiner.join(data["present"]))
-                if data["missing"]:
-                    joiner = ", " if english else "、"
-                    bits.append(("Missing: " if english else "还缺：") + joiner.join(data["missing"]))
-                if next_step.strip():
-                    bits.append(next_step.strip())
-                clear = " ".join(bits)
-            data["clear"] = address_as_user(clear, locale)
-            data["present"] = address_as_user(data["present"], locale)
-            data["missing"] = address_as_user(data["missing"], locale)
-            data["next_step"] = address_as_user(next_step, locale)
-            data["status"] = "success"
-            data["locale"] = locale
-            data["advice_source"] = "model"
-            if english:
-                data["note"] = "Practice feedback only. This is not a prediction of an interview result."
-            else:
-                data["note"] = "这是练习反馈，不是对面试结果的预测。"
             return data
         prompt = (
             "Write one interview practice question for this role, grounded in the uploaded documents. "
             "Return only JSON {\"question\": \"...\"}. Do not write a sample answer, and do not repeat the documents. "
-            "Do not invent employers.\n"
+            "Do not invent employers. Write the question in English.\n"
             if english else
             "根据这个岗位和已上传材料，写一道面试练习题。只返回 JSON {\"question\": \"...\"}。"
             "不要写示范回答，不要重复材料，不要编造公司。\n"
         )
-        response = client_chat.chat.completions.create(
-            model="deepseek-chat",
-            messages=[{"role": "system", "content": prompt + evidence}],
-            temperature=0.2,
-            max_tokens=600,
-        )
-        question = parse_interview_question(response.choices[0].message.content or "")
+        question = _question_once(prompt + evidence)
         if not question:
             return unavailable
+        if english and _has_chinese(question):
+            # 英文出题若写成中文，再明确要求用英文写一次
+            question = _question_once(
+                "Write strictly in English. Do not use Chinese characters.\n" + prompt + evidence
+            )
+            if not question or _has_chinese(question):
+                return unavailable
         return {
             "status": "success",
             "locale": locale,
