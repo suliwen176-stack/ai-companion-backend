@@ -238,6 +238,7 @@ class CompanionApiTests(unittest.TestCase):
                 "user_message": "今天又改了一页作品集", "voice_enabled": False})
         self.assertEqual(chat.json()["status"], "success")
         self.assertIn("改完作品集", captured["messages"][0]["content"])
+        self.assertIn("这周改了首页", captured["messages"][0]["content"])
         self.assertIn("职业转型", captured["messages"][0]["content"])
         self.assertFalse(chat.json()["crisis"]["detected"])
         self.assertEqual(chat.json()["affection"], 50)
@@ -277,6 +278,8 @@ class CompanionApiTests(unittest.TestCase):
         self.assertIn("运营", lookback["narrative"])
         self.assertFalse(lookback["clamped"])
         self.assertTrue(lookback["timeline"])
+        self.assertIn("改完作品集", " ".join(lookback["analysis"]["moved"]))
+        self.assertTrue(lookback["analysis"]["next_step"])
 
     def test_crisis_response_shape(self):
         registered = self._register(
@@ -1327,6 +1330,98 @@ class CompanionApiTests(unittest.TestCase):
         self.assertEqual(wei_preview.headers.get("x-voice-engine"), "edge")
         self.assertEqual(man_preview.status_code, 200)
         self.assertEqual(man_preview.headers.get("x-voice-engine"), "edge")
+
+    def test_career_questions_use_records_and_stay_honest(self):
+        previous_search = os.environ.pop("TAVILY_API_KEY", None)
+        registered = self._register(locale="zh-CN")
+        headers = self._auth(registered.json()["token"])
+        self.client.put("/api/transition", headers=headers, json={
+            "from_role": "财务", "to_role": "企业数字化", "context_note": "在职"})
+        created = self.client.post("/api/goals", headers=headers, json={
+            "title": "写出转型第一步", "progress": 0})
+        goal_id = created.json()["goal"]["id"]
+        self.client.post(f"/api/goals/{goal_id}/checkins", headers=headers, json={
+            "note": "还没开始，卡在不知道先学什么", "progress": 0})
+        uploaded = self.client.post("/api/career/documents", headers=headers, json={
+            "kind": "resume", "filename": "resume.txt",
+            "text": "财务分析 Excel 预算",
+        })
+        self.assertEqual(uploaded.json()["status"], "success")
+        self.client.post("/api/career/documents", headers=headers, json={
+            "kind": "jd", "filename": "jd.txt",
+            "text": "企业数字化 Excel SQL 流程",
+        })
+        intake = self.client.post("/api/career/intake", headers=headers, json={
+            "from_role": "财务", "to_role": "企业数字化",
+            "question": "我想从财务转去做企业数字化，但不知道从哪开始",
+        }).json()
+        self.assertEqual(intake["status"], "success")
+        self.assertEqual(intake["transition"]["to_role"], "企业数字化")
+        analyzed = self.client.post("/api/career/analyze", headers=headers, json={
+            "question": "我想从财务转去做企业数字化，但不知道从哪开始",
+        }).json()
+        self.assertEqual(analyzed["problem_type"], "transition")
+        self.assertTrue(any("财务" in item for item in analyzed["known"]))
+        self.assertTrue(analyzed["missing"] or analyzed["known"])
+        self.assertTrue(analyzed["options"])
+        self.assertTrue(analyzed["next_step"])
+        self.assertEqual(analyzed["search"], "unavailable")
+        self.assertIn("不要声称已经搜索过", analyzed["search_note"])
+        self.assertEqual(analyzed["salary_data"], "unavailable")
+
+        gap = self.client.post("/api/career/analyze", headers=headers, json={
+            "question": "这份简历和职位描述差在哪",
+        }).json()
+        self.assertEqual(gap["problem_type"], "resume")
+        self.assertEqual(gap["comparison"]["external_taxonomy"], "unavailable")
+        self.assertTrue(any("SQL" in item or "sql" in item.lower()
+                            for item in gap["comparison"]["missing_from_resume"]))
+
+        captured = {}
+
+        def _capture(**kwargs):
+            captured["messages"] = kwargs.get("messages")
+            captured["tools"] = kwargs.get("tools")
+            return _reply("已知你在财务，目标是企业数字化。下一步先写出差距。")
+
+        questions = (
+            "我想从财务转去做企业数字化，但不知道从哪开始",
+            "不知道自己适合做什么工作",
+            "我想涨薪，怎么谈",
+            "我想学一门技能，从哪学起",
+            "考证有没有用",
+            "领导不认可我的成绩，怎么沟通",
+        )
+        for question in questions:
+            with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_capture):
+                chat = self.client.post("/api/chat", headers=headers, json={
+                    "user_message": question, "voice_enabled": False})
+            body = chat.json()
+            self.assertEqual(body["status"], "success")
+            self.assertEqual(body["mode"], "push")
+            self.assertNotEqual(body["career"]["problem_type"], "none")
+            self.assertIn("还没开始，卡在不知道先学什么", captured["messages"][0]["content"])
+            tool_names = [item["function"]["name"] for item in captured["tools"]]
+            self.assertNotIn("get_weather", tool_names)
+            self.assertNotIn("search_web", tool_names)
+            self.assertIn("不要声称已经搜索过", captured["messages"][0]["content"])
+
+        started = self.client.post("/api/career/interview", headers=headers, json={
+            "action": "start", "role": "企业数字化", "locale": "zh-CN"}).json()
+        self.assertTrue(started["question"])
+        short = self.client.post("/api/career/interview", headers=headers, json={
+            "action": "answer", "answer": "还行", "locale": "zh-CN"}).json()
+        self.assertTrue(short["missing"])
+        english = self.client.post("/api/career/analyze", headers=headers, json={
+            "question": "I want a raise. How do I negotiate?",
+            "locale": "en",
+        }).json()
+        self.assertEqual(english["problem_type"], "salary")
+        self.assertEqual(english["locale"], "en")
+        self.assertIn("Do not claim", english["search_note"])
+        self.assertIsNone(re.search(r"[\u4e00-\u9fff]", english["search_note"]))
+        if previous_search is not None:
+            os.environ["TAVILY_API_KEY"] = previous_search
 
     def test_dashscope_base_stays_beijing_until_configured(self):
         previous = os.environ.pop("DASHSCOPE_HTTP_BASE", None)

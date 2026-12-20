@@ -27,6 +27,15 @@ from dotenv import load_dotenv
 from sqlalchemy import UniqueConstraint, create_engine, Column, Integer, String, Text, DateTime, text, func
 from sqlalchemy.orm import declarative_base, sessionmaker
 
+from career_coach import (
+    build_career_result,
+    career_prompt_block,
+    extract_document_text,
+    interview_feedback,
+    interview_question,
+    is_career_question,
+    lookback_analysis,
+)
 from companion_career import (
     ai_disclosure_for_locale,
     CANNOT_NOTIFY,
@@ -215,6 +224,17 @@ class CareerGoal(Base):
     source = Column(String, default="user")     # user / confirmed
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
+class CareerDocument(Base):
+    """用户上传的简历、职位描述或其他职业材料。只属于这个账号。"""
+    __tablename__ = "career_documents"
+    id = Column(Integer, primary_key=True, index=True)
+    client_id = Column(String, index=True)
+    kind = Column(String, default="other")  # resume / jd / other
+    filename = Column(String, default="")
+    text = Column(Text, default="")
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
 
 
 class GoalCheckIn(Base):
@@ -448,6 +468,7 @@ def _delete_client_data(db, client_id: str):
         TransitionProfile.client_id == client_id).delete()
     counts["memories"] = db.query(UserMemory).filter(UserMemory.client_id == client_id).delete()
     counts["messages"] = db.query(ChatHistory).filter(ChatHistory.client_id == client_id).delete()
+    counts["documents"] = db.query(CareerDocument).filter(CareerDocument.client_id == client_id).delete()
     counts["voices"] = db.query(VoiceProfile).filter(VoiceProfile.client_id == client_id).delete()
     counts["subscriptions"] = db.query(ProSubscription).filter(
         ProSubscription.client_id == client_id).delete()
@@ -486,7 +507,7 @@ def _claim_guest_data(db, new_client_id: str, guest_token: str) -> dict:
     if not old or old == new_client_id:
         return {"claimed": False, "reason": "empty"}
     for model in (UserMemory, ChatHistory, CareerGoal, GoalCheckIn,
-                  VoiceProfile, EventLog):
+                  CareerDocument, VoiceProfile, EventLog):
         db.query(model).filter(model.client_id == old).update(
             {model.client_id: new_client_id}, synchronize_session=False)
     db.query(TransitionProfile).filter(TransitionProfile.client_id == old).update(
@@ -1026,15 +1047,6 @@ def build_tools():
                 "required": ["action", "note"],
             },
         },
-    }, {
-        "type": "function",
-        "function": {
-            "name": "get_weather",
-            "description": "查询指定城市的实时天气",
-            "parameters": {"type": "object",
-                           "properties": {"city": {"type": "string"}},
-                           "required": ["city"]}
-        }
     }]
     if tavily_key():
         tools.append({
@@ -1071,8 +1083,8 @@ BASE_PROMPT = """你是职业转型期的 AI 陪伴。你不是真人，不是�
 emotion 是你对对方此刻状态的回应。若需要调用工具，先调用工具，拿到结果后再按此协议输出最终 JSON。
 
 【工具规则】
-- 用户问天气时，必须先调用 get_weather 拿真实数据。
-- 用户问到实时信息、新闻、或你不确定的最新事实时，先调用 search_web 再回答，不要编造。
+- 用户问到实时信息、新闻、或你不确定的最新事实时，只有工具列表里有 search_web 才能搜索。没有这个工具时，明确说这次不能搜索，不要假装搜过。
+- 不要编造薪资数字、岗位数量或市场行情。
 - 转型目标有实质变化时调用 propose_goal_update，不要把建议说成已经保存。"""
 
 # 公开角色。id 保留 "girl"（晴）。薇、曼已下架，旧请求回落到晴，旧记录不删。
@@ -1293,14 +1305,18 @@ MODE_STANCES = {
 
 def detect_mode(user_message: str, explicit: str = "auto") -> str:
     """返回 "push" | "hold" | "story" | "neutral"。用户显式换挡优先于自动识别。"""
-    if explicit in ("push", "hold", "story"):
+    if explicit in ("push", "hold"):
         return explicit
+    if explicit == "story":
+        return "neutral"
     text = (user_message or "").strip()
     if not text:
         return "neutral"
-    # 讲故事/哄睡是明确意图，优先于情绪与任务词
-    if any(k in text for k in STORY_KEYWORDS):
-        return "story"
+    # 危机优先托住。普通职业问题即使带着情绪词，也先做职业上的事。
+    if detect_crisis(text)["detected"]:
+        return "hold"
+    if is_career_question(text):
+        return "push"
     has_push = any(k in text for k in PUSH_KEYWORDS)
     has_hold = (any(k in text for k in HOLD_KEYWORDS)
                 or detect_crisis(text)["detected"])
@@ -1913,7 +1929,8 @@ def _load_goal_dicts(client_id: str):
 
 def build_system_prompt(char_id: str = DEFAULT_CHAR_ID, user_message: str = "",
                         mode: str = "neutral", client_id: str = "",
-                        crisis_level: str = "", locale: str = "zh-CN"):
+                        crisis_level: str = "", locale: str = "zh-CN",
+                        career_block: str = ""):
     """角色人设 + 目标优先的记忆 + 已确认目标 + 模式姿态"""
     char_config = CHARACTERS.get(char_id, CHARACTERS[DEFAULT_CHAR_ID])
     base = BASE_PROMPT + "\n\n【你的角色（必须始终以这个身份说话）】\n" + char_config["persona"]
@@ -1930,18 +1947,8 @@ def build_system_prompt(char_id: str = DEFAULT_CHAR_ID, user_message: str = "",
         base += "\n".join(lines)
     profile, goals = _load_goal_dicts(client_id)
     base += "\n\n" + format_goals_block(profile, goals)
-    if STYLE_SAMPLES:
-        # 风格样本按模式分层：托底时参考接住情绪的样本，推进时参考专业利落的样本
-        want = MODE_STYLE_CATEGORIES.get(mode)
-        pool = ([s for s in STYLE_SAMPLES if s.get("category") in want] if want
-                else STYLE_SAMPLES) or STYLE_SAMPLES
-        picks = random.sample(pool, min(6, len(pool)))
-        shots = ["\n\n【说话风格示例（模仿这种口吻与节奏，但不要照抄内容）】"]
-        for s in picks:
-            u = s.get("user_zh") or s.get("user", "")
-            a = s.get("assistant_zh") or s.get("assistant", "")
-            shots.append(f"她说：{u}\n你回：{a}")
-        base += "\n".join(shots)
+    if career_block:
+        base += "\n\n" + career_block
     stance = MODE_STANCES.get(mode)
     if stance:
         base += "\n\n" + stance
@@ -3067,10 +3074,184 @@ def transition_lookback(request: Request, days: int = 30, locale: str = ""):
             "quotes": quotes,
             "timeline": timeline,
             "narrative": narrative,
+            "analysis": lookback_analysis(
+                [_goal_dict(row) for row in goal_rows], checkin_payload, loc),
             "plan_note": _goal_limits(user.client_id, english)["plan_note"],
         }
     finally:
         db.close()
+
+
+def _career_documents(client_id: str) -> list:
+    if not (DB_READY and SessionLocal and client_id):
+        return []
+    db = SessionLocal()
+    try:
+        rows = (db.query(CareerDocument)
+                .filter(CareerDocument.client_id == client_id)
+                .order_by(CareerDocument.id.desc()).limit(8).all())
+        return [{
+            "id": row.id, "kind": row.kind, "filename": row.filename,
+            "text": row.text or "",
+        } for row in rows]
+    finally:
+        db.close()
+
+
+def _career_checkins(client_id: str) -> list:
+    if not (DB_READY and SessionLocal and client_id):
+        return []
+    db = SessionLocal()
+    try:
+        goals = {row.id: row.title for row in db.query(CareerGoal).filter(
+            CareerGoal.client_id == client_id).all()}
+        rows = (db.query(GoalCheckIn)
+                .filter(GoalCheckIn.client_id == client_id)
+                .order_by(GoalCheckIn.id.desc()).limit(8).all())
+        return [_checkin_dict(row, goals.get(row.goal_id, "")) for row in rows]
+    finally:
+        db.close()
+
+
+def _career_for_turn(client_id: str, question: str, locale: str) -> dict:
+    profile, goals = _load_goal_dicts(client_id)
+    memories, _groups = get_all_memories(client_id)
+    return build_career_result(
+        question, profile, goals, _career_checkins(client_id), memories,
+        _career_documents(client_id), locale, search_available=bool(tavily_key()),
+    )
+
+
+class CareerDocumentIn(BaseModel):
+    kind: str = "other"
+    filename: str = ""
+    text: str = ""
+    content_base64: str = ""
+    locale: Optional[str] = None
+
+
+class CareerIntakeIn(BaseModel):
+    from_role: Optional[str] = None
+    to_role: Optional[str] = None
+    context_note: Optional[str] = None
+    question: str = ""
+    locale: Optional[str] = None
+
+
+class CareerAnalyzeIn(BaseModel):
+    question: str = ""
+    locale: Optional[str] = None
+
+
+class CareerInterviewIn(BaseModel):
+    action: str = "start"
+    role: str = ""
+    answer: str = ""
+    index: int = 0
+    locale: Optional[str] = None
+
+
+@app.get("/api/career/documents")
+def list_career_documents(request: Request, locale: str = ""):
+    user = require_user(request)
+    english = _viewer_locale(request, user, locale) == "en"
+    if not (DB_READY and SessionLocal):
+        return {"status": "error", "message": _copy(english, "数据库未就绪", "Database is not ready.")}
+    docs = _career_documents(user.client_id)
+    for doc in docs:
+        doc["text"] = (doc.get("text") or "")[:4000]
+    return {"status": "success", "documents": docs}
+
+
+@app.post("/api/career/documents")
+def upload_career_document(req: CareerDocumentIn, request: Request):
+    user = require_user(request)
+    english = _viewer_locale(request, user, req.locale or "") == "en"
+    kind = req.kind if req.kind in {"resume", "jd", "other"} else "other"
+    text_value = (req.text or "").strip()
+    if not text_value and req.content_base64:
+        try:
+            raw = base64.b64decode(req.content_base64)
+        except Exception:
+            return {"status": "error", "message": _copy(
+                english, "文件内容无法读取", "The file could not be read.")}
+        if len(raw) > 1_500_000:
+            return {"status": "error", "message": _copy(
+                english, "文件太大", "The file is too large.")}
+        try:
+            text_value = extract_document_text(req.filename, raw)
+        except RuntimeError as exc:
+            return {"status": "error", "message": str(exc)}
+    if not text_value:
+        return {"status": "error", "message": _copy(
+            english, "没有读到文字", "No text was found in that file.")}
+    if not (DB_READY and SessionLocal):
+        return {"status": "error", "message": _copy(english, "数据库未就绪", "Database is not ready.")}
+    db = SessionLocal()
+    try:
+        row = CareerDocument(
+            client_id=user.client_id, kind=kind,
+            filename=(req.filename or kind)[:120], text=text_value[:20000])
+        db.add(row)
+        db.commit()
+        db.refresh(row)
+        return {"status": "success", "document": {
+            "id": row.id, "kind": row.kind, "filename": row.filename,
+            "chars": len(row.text or ""),
+        }}
+    finally:
+        db.close()
+
+
+@app.post("/api/career/intake")
+def career_intake(req: CareerIntakeIn, request: Request):
+    """保存转型方向，并返回这一轮可核对的职业简报。"""
+    saved = put_transition(TransitionUpdate(
+        from_role=req.from_role, to_role=req.to_role, context_note=req.context_note,
+    ), request, req.locale or "")
+    if saved.get("status") != "success":
+        return saved
+    user = require_user(request)
+    locale = _viewer_locale(request, user, req.locale or "")
+    result = _career_for_turn(user.client_id, req.question, locale)
+    result["status"] = "success"
+    result["locale"] = locale
+    result["transition"] = saved.get("transition")
+    return result
+
+
+@app.post("/api/career/analyze")
+def analyze_career(req: CareerAnalyzeIn, request: Request):
+    user = require_user(request)
+    locale = _viewer_locale(request, user, req.locale or "")
+    result = _career_for_turn(user.client_id, req.question, locale)
+    result["status"] = "success"
+    result["locale"] = locale
+    return result
+
+
+@app.post("/api/career/interview")
+def career_interview(req: CareerInterviewIn, request: Request):
+    user = require_user(request)
+    locale = _viewer_locale(request, user, req.locale or "")
+    if req.action == "answer":
+        feedback = interview_feedback(req.answer, locale)
+        feedback["status"] = "success"
+        feedback["locale"] = locale
+        return feedback
+    question = interview_question(locale, req.index)
+    role = (req.role or "").strip()
+    return {
+        "status": "success",
+        "locale": locale,
+        "role": role,
+        "question": question,
+        "note": (
+            "Practice only. This is not a prediction of an interview result."
+            if locale == "en" else
+            "这是练习，不是对面试结果的预测。"
+        ),
+    }
 
 
 def _best_effort_cancel_stripe(customer_id: str) -> str:
@@ -3669,13 +3850,15 @@ def chat(request: ChatRequest, http_request: Request):
             recent_records = (db.query(ChatHistory)
                               .filter(ChatHistory.character == char_id,
                                       ChatHistory.client_id == cid)
-                              .order_by(ChatHistory.id.desc()).limit(8).all())
+                              .order_by(ChatHistory.id.desc()).limit(16).all())
             recent_records.reverse()
 
         # 人设 + 目标优先的记忆 + 已确认目标 + 危机协议
+        career = _career_for_turn(cid, request.user_message, locale)
         messages = [{"role": "system", "content": build_system_prompt(
             char_id, request.user_message, mode, client_id=cid,
-            crisis_level=crisis["level"] or "", locale=locale)}]
+            crisis_level=crisis["level"] or "", locale=locale,
+            career_block=career_prompt_block(career, locale))}]
         for record in recent_records:
             # 跳过空内容与每日早安（早安是主动陪伴消息，不当作对话上下文）
             if record.content and not record.content.startswith("【早安】"):
@@ -3810,6 +3993,7 @@ def chat(request: ChatRequest, http_request: Request):
             "mode": mode,
             "voice": voice_info,
             "goal_proposals": proposals,
+            "career": career,
             "crisis": build_crisis_payload(crisis, _contact_view(user), locale),
             "compliance": {
                 "adult_confirmed": _as_bool_or_none(user.adult_confirmed),
