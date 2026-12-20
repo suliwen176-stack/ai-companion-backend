@@ -28,10 +28,14 @@ from sqlalchemy import UniqueConstraint, create_engine, Column, Integer, String,
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 from career_coach import (
+    apply_model_classification,
     apply_model_coaching,
+    apply_model_comparison,
     build_career_result,
     career_prompt_block,
+    classification_prompt,
     coaching_prompt,
+    comparison_prompt,
     extract_document_text,
     interview_feedback,
     interview_question,
@@ -3128,8 +3132,43 @@ def _career_for_turn(client_id: str, question: str, locale: str) -> dict:
 def _career_desk_result(client_id: str, question: str, locale: str) -> dict:
     """职业台先做确定性核对，再让 deepseek-chat 写辅导。模型失败或编造时退回有限核对。"""
     result = _career_for_turn(client_id, question, locale)
+    if result.get("problem_type") in {"none", "unclear", ""}:
+        try:
+            classified = client_chat.chat.completions.create(
+                model="deepseek-chat",
+                messages=[{"role": "system", "content": classification_prompt(question, locale)}],
+                temperature=0,
+                max_tokens=40,
+            )
+            kind = apply_model_classification(
+                question, (classified.choices[0].message.content or "").strip())
+            if kind:
+                profile, goals = _load_goal_dicts(client_id)
+                memories, _groups = get_all_memories(client_id)
+                result = build_career_result(
+                    question, profile, goals, _career_checkins(client_id), memories,
+                    _career_documents(client_id), locale, search_available=bool(tavily_key()),
+                    forced_kind=kind)
+        except Exception as exc:
+            print(f"[career] 模型分类失败: {type(exc).__name__}", flush=True)
     profile, goals = _load_goal_dicts(client_id)
     documents = _career_documents(client_id)
+    resume = next((doc.get("text") or "" for doc in documents if doc.get("kind") == "resume"), "")
+    jd = next((doc.get("text") or "" for doc in documents if doc.get("kind") == "jd"), "")
+    if result.get("comparison") and resume and jd:
+        try:
+            compared = client_chat.chat.completions.create(
+                model="deepseek-chat",
+                messages=[{"role": "system", "content": comparison_prompt(resume, jd, locale)}],
+                temperature=0,
+                max_tokens=500,
+            )
+            result["comparison"] = apply_model_comparison(
+                result["comparison"],
+                (compared.choices[0].message.content or "").strip(),
+                resume, jd)
+        except Exception as exc:
+            print(f"[career] 模型对比失败，改用材料核对: {type(exc).__name__}", flush=True)
     evidence = json.dumps({
         "question": question,
         "profile": profile,
@@ -3141,7 +3180,7 @@ def _career_desk_result(client_id: str, question: str, locale: str) -> dict:
         response = client_chat.chat.completions.create(
             model="deepseek-chat",
             messages=[
-                {"role": "system", "content": coaching_prompt(result, question, locale)},
+                {"role": "system", "content": coaching_prompt(result, question, locale, documents)},
                 {"role": "user", "content": question or ""},
             ],
             temperature=0.2,

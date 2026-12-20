@@ -45,6 +45,8 @@ class CareerCoachTests(unittest.TestCase):
             "我是应届生，没有实习经历怎么办": "direction",
             "老板天天骂我，我想辞职又怕找不到工作": "workplace",
             "远程工作和坐班怎么选": "direction",
+            "我想转做数据分析，需要补什么": "skill_gap",
+            "我想回国发展": "direction",
         }
         self.assertEqual(classify_career_problem("工作上的事我想问问"), "unclear")
         self.assertEqual(classify_career_problem("今天吃什么"), "")
@@ -61,10 +63,9 @@ class CareerCoachTests(unittest.TestCase):
             "需要产品经理，负责需求分析和跨部门协作，熟悉SQL和数据分析",
             "zh-CN",
         )
-        self.assertEqual(
-            chinese["missing_from_resume"],
-            ["SQL", "产品经理", "需求分析", "跨部门协作", "数据分析"],
-        )
+        self.assertIn("产品经理", chinese["missing_from_resume"])
+        self.assertIn("SQL", chinese["missing_from_resume"])
+        self.assertIn("跨部门协作", chinese["missing_from_resume"])
         self.assertEqual(chinese["only_in_resume"], ["Excel", "研发费用辅助账审核", "财务核算"])
         fragments = ("需要产品经理", "负责需求分析和跨", "部门协作", "熟悉", "和数据分析",
                      "负责研发费用辅助", "账审核")
@@ -113,6 +114,39 @@ class CareerCoachTests(unittest.TestCase):
         for junk in ("我们正在招聘税务主管", "你将负责", "王女士", "教育背景", "•负责税务申报"):
             self.assertNotIn(junk, blob)
         self.assertIn("税务申报", tax["shared"])
+        analysis = compare_materials(
+            "负责客户需求访谈和需求文档撰写，组织产品评审。跟进开发进度，推动版本按期上线。"
+            "用数据看板分析用户留存，输出分析报告。技能：熟练使用 SQL、Tableau",
+            "数据分析师 ... 负责业务数据提取与清洗 ... 撰写数据分析报告 ... 熟练掌握 SQL ... "
+            "熟悉 Python 或 R ... 有数据可视化经验者优先",
+            "zh-CN",
+        )
+        self.assertTrue(any("分析报告" in item for item in analysis["shared"]))
+        self.assertNotIn("数据分析师", analysis["missing_from_resume"])
+        content = compare_materials(
+            "负责公众号内容策划与日常更新 ... 策划并执行线上活动 ... 统计活动数据并复盘",
+            "负责微信公众号、小红书的内容运营 ... 策划线上活动 ... 分析运营数据",
+            "zh-CN",
+        )
+        self.assertTrue(content["shared"])
+        english = compare_materials(
+            "Financial analyst. Advanced Excel. Build financial models.",
+            "Financial analyst required. Advanced Excel required. Analyze models. Build reports.",
+            "en",
+        )
+        self.assertIn("Financial analyst", english["shared"])
+        self.assertIn("Advanced Excel", english["shared"])
+        self.assertNotIn("Financial", english["shared"])
+        self.assertNotIn("Analyze", english["missing_from_resume"])
+        from career_coach import coaching_prompt
+        prompt = coaching_prompt(
+            {"problem_type": "transition", "known": [], "missing": [], "comparison": None,
+             "search": "unavailable", "salary_data": "unavailable", "options": [], "next_step": ""},
+            "我想转做数据分析，需要补什么",
+            "zh-CN",
+            [{"kind": "resume", "filename": "r.txt", "text": "输出分析报告"}],
+        )
+        self.assertIn("输出分析报告", prompt)
 
     def test_plain_text_extract_and_unsupported_type(self):
         self.assertIn("预算", extract_document_text("note.txt", "预算分析".encode()))

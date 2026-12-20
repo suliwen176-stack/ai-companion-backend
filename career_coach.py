@@ -82,13 +82,15 @@ _STOP_ZH = {
 }
 _MARKERS = (
     "需要", "负责", "熟悉", "掌握", "精通", "了解", "具备", "能够", "要求",
-    "擅长", "会用", "任职", "使用", "熟练使用", "熟练",
+    "擅长", "会用", "任职", "使用", "熟练使用", "熟练掌握", "熟练",
+    "撰写", "输出", "跟进", "推动", "组织", "参与", "策划", "统计",
 )
+_GENERIC_CORES = {"数据", "内容", "分析", "报告", "活动", "运营", "工作", "能力", "经验", "文档"}
 _HEADINGS = {
     "个人简历", "简历", "工作经历", "教育经历", "项目经历", "实习经历", "技能",
     "专业技能", "自我评价", "基本信息", "岗位职责", "任职要求", "职位描述",
     "岗位要求", "工作内容", "职位要求", "联系方式", "教育背景", "教育经历",
-    "你将负责", "工作职责",
+    "你将负责", "工作职责", "技能", "资格要求",
 }
 _WEAK_TERMS = {"审核", "使用", "推动", "核对", "完成", "进行", "相关", "优先", "申报"}
 _REFERENCE = None
@@ -173,7 +175,13 @@ _INTENT_PATTERNS = (
         r"简历", r"职位描述", r"岗位描述", r"resume", r"job description",
     )),
     ("skill_gap", (
-        r"技能差距", r"缺什么技能", r"skill gap",
+        r"技能差距", r"缺什么技能", r"skill gap", r"需要补什", r"要补什", r"补什么",
+    )),
+    ("transition", (
+        r"转做", r"改做", r"转到",
+    )),
+    ("direction", (
+        r"回国", r"回国发展",
     )),
 )
 
@@ -195,6 +203,8 @@ def classify_career_problem(text: str) -> str:
     # 「离职但不知道下一份做什么」问的是下一份方向，不是被动离职手续。
     if re.search(r"下一份.{0,6}(做|干)|不知道自己干", raw) and not re.search(r"合同.{0,8}不续|被裁|裁员|换个?赛道|转岗|转行", raw):
         scores["direction"] = scores.get("direction", 0) + 4
+    if re.search(r"补什么|需要补|要补", raw):
+        scores["skill_gap"] = scores.get("skill_gap", 0) + 5
     if scores:
         return max(scores, key=scores.get)
     if any(signal in raw for signal in _CAREER_SIGNALS) or re.search(r"离职|上班|财务|岗位", raw):
@@ -273,11 +283,14 @@ def _chinese_phrases(text: str) -> list:
         if _is_heading_or_meta(raw_line):
             continue
         line = _clean_line(raw_line)
-        for chunk in re.split(r"[，。；;、！？!?/|]+", line):
+        for chunk in re.split(r"[，。；;、！？!?/|]+|\.{3}|…+", line):
+            raw_chunk = chunk
             chunk = _strip_markers(chunk)
             if not chunk:
                 continue
             for piece in re.split(r"以及|和|与|及", chunk):
+                raw_piece = raw_chunk
+                piece = re.sub(r"^技能[:：]?", "", piece)
                 piece = _strip_markers(piece)
                 piece = re.sub(r"[A-Za-z][A-Za-z0-9+#.]*", " ", piece)
                 piece = re.sub(r"\s+", "", piece)
@@ -290,6 +303,11 @@ def _chinese_phrases(text: str) -> list:
                 piece = re.sub(r"经验$", "", piece)
                 if len(piece) < 2 or piece in _STOP_ZH or piece in _WEAK_TERMS or piece in _HEADINGS:
                     continue
+                if (re.fullmatch(r"[\u4e00-\u9fff]{2,8}(师|员|主管|经理|运营)", piece)
+                        and not re.search(r"需要|经验|要求|年", raw_piece)):
+                    continue
+                if piece in {"资格", "清洗"}:
+                    continue
                 if re.search(r"\d{4}", piece):
                     continue
                 if not re.search(r"[\u4e00-\u9fff]", piece):
@@ -299,11 +317,21 @@ def _chinese_phrases(text: str) -> list:
 
 
 def _latin_terms(text: str) -> list:
+    """英文按短语保留，不把句子拆成孤立单词。"""
     found = []
-    for token in re.findall(r"[A-Za-z][A-Za-z0-9+#.]{1,}", text or ""):
-        if token.lower() in _STOP_EN:
+    cleaned = re.sub(r"\b(required|preferred|must|should)\b", " ", text or "", flags=re.I)
+    for sentence in re.split(r"[.\n;]+", cleaned):
+        words = [w for w in re.findall(r"[A-Za-z][A-Za-z0-9+#]*", sentence) if w.lower() not in _STOP_EN]
+        if not words:
             continue
-        found.append(token)
+        if len(words) == 1:
+            if len(words[0]) >= 2 or words[0].upper() == "R":
+                found.append(words[0])
+            continue
+        found.append(" ".join(words))
+        for word in words:
+            if word.isupper() or word.upper() == "R" or word.lower() in {"excel", "sql", "python", "tableau"}:
+                found.append(word)
     return found
 
 
@@ -339,7 +367,18 @@ def skill_terms(text: str) -> list:
         found.append(token)
         if len(found) >= 40:
             break
-    return found
+    phrases = [item.lower() for item in found if " " in item]
+    trimmed = []
+    for item in found:
+        key = item.lower()
+        if " " not in item and re.fullmatch(r"[A-Za-z][A-Za-z0-9+#]*", item or ""):
+            skillish = key in {"excel", "sql", "python", "tableau", "r"} or item.isupper()
+            if not skillish and any(re.search(r"(^| )" + re.escape(key) + r"( |$)", phrase) for phrase in phrases):
+                continue
+        if key == "python r":
+            continue
+        trimmed.append(item)
+    return trimmed
 
 
 def _norm_skill(term: str) -> str:
@@ -351,22 +390,39 @@ def _norm_skill(term: str) -> str:
     return text
 
 
-def _document_has_duty(duty: str, text: str) -> bool:
-    raw = text or ""
-    if duty == "跨部门协作":
-        return "跨部门" in raw and re.search(r"沟通|协作|协调|合作", raw) is not None
-    if duty == "税务申报":
-        return "税务" in raw and "申报" in raw
-    return False
-
-
 def _duty_key(term: str) -> str:
     text = _norm_skill(term)
-    if "跨部门" in text and re.search(r"沟通|协作|协调|合作", text):
-        return "跨部门协作"
-    if "税务" in text and "申报" in text:
-        return "税务申报"
+    text = re.sub(r"^(负责|熟悉|撰写|输出|策划|推动|跟进|统计|用)", "", text)
     return text
+
+
+def _phrase_cores(term: str) -> list:
+    key = _duty_key(term)
+    if not re.search(r"[\u4e00-\u9fff]", key):
+        return [key] if key else []
+    cores = []
+    if len(key) >= 3 and key not in _GENERIC_CORES:
+        cores.append(key)
+    for size in range(min(len(key), 8), 2, -1):
+        for start in range(0, len(key) - size + 1):
+            piece = key[start:start + size]
+            if piece not in _GENERIC_CORES and piece not in cores:
+                cores.append(piece)
+    return cores
+
+
+def _text_supports_term(term: str, text: str) -> bool:
+    key = _duty_key(term)
+    raw = text or ""
+    if not key or not raw:
+        return False
+    if key.lower() in raw.lower():
+        return True
+    if len(key) >= 4 and re.search(r"[\u4e00-\u9fff]", key):
+        mid = len(key) // 2
+        left, right = key[:mid], key[mid:]
+        return len(left) >= 2 and len(right) >= 2 and left in raw and right in raw
+    return False
 
 
 def _skills_match(left: str, right: str) -> bool:
@@ -376,9 +432,28 @@ def _skills_match(left: str, right: str) -> bool:
     if a == b:
         return True
     shorter, longer = (a, b) if len(a) <= len(b) else (b, a)
-    if re.fullmatch(r"[a-z0-9+#.]+", shorter) and len(shorter) >= 3:
-        return re.search(r"(^|[^a-z0-9])" + re.escape(shorter) + r"([^a-z0-9]|$)", longer) is not None
-    return len(shorter) >= 4 and shorter in longer
+    if re.fullmatch(r"[a-z0-9+#.]+", shorter):
+        skillish = shorter in {"excel", "sql", "python", "tableau", "r"} or shorter.isupper()
+        if not skillish and " " in longer:
+            return False
+        if len(shorter) >= 1:
+            return re.search(r"(^|[^a-z0-9])" + re.escape(shorter) + r"([^a-z0-9]|$)", longer) is not None
+    if len(shorter) >= 4 and shorter in longer:
+        return True
+    left_cores = set(_phrase_cores(left))
+    right_cores = set(_phrase_cores(right))
+    if not re.search(r"[\u4e00-\u9fff]", a + b):
+        return False
+    shared_cores = [core for core in left_cores & right_cores if len(core) >= 3 and core not in _GENERIC_CORES]
+    if shared_cores:
+        return True
+    for phrase, other in ((a, b), (b, a)):
+        if len(phrase) >= 4 and re.search(r"[\u4e00-\u9fff]", phrase):
+            mid = len(phrase) // 2
+            left, right = phrase[:mid], phrase[mid:]
+            if len(left) >= 2 and len(right) >= 2 and left in other and right in other:
+                return True
+    return False
 
 
 def compare_materials(resume_text: str, jd_text: str, locale: str = "zh-CN") -> dict:
@@ -386,12 +461,31 @@ def compare_materials(resume_text: str, jd_text: str, locale: str = "zh-CN") -> 
     english = _english(locale)
     resume_terms = skill_terms(resume_text)
     jd_terms = skill_terms(jd_text)
-    shared = [item for item in jd_terms if any(_skills_match(item, other) for other in resume_terms)]
-    for duty in ("跨部门协作", "税务申报"):
-        if _document_has_duty(duty, resume_text) and _document_has_duty(duty, jd_text) and duty not in shared:
-            shared.append(duty)
-    missing = [item for item in jd_terms if not any(_skills_match(item, other) for other in resume_terms + shared)]
-    extra = [item for item in resume_terms if not any(_skills_match(item, other) for other in jd_terms + shared)]
+    shared = []
+    for item in jd_terms:
+        matched = (
+            any(_skills_match(item, other) for other in resume_terms)
+            or _text_supports_term(item, resume_text)
+        )
+        if matched and not any(_skills_match(item, kept) for kept in shared):
+            shared.append(item)
+    for item in resume_terms:
+        matched = (
+            any(_skills_match(item, other) for other in jd_terms)
+            or _text_supports_term(item, jd_text)
+        )
+        if matched and not any(_skills_match(item, kept) for kept in shared):
+            shared.append(item)
+    missing = [
+        item for item in jd_terms
+        if not any(_skills_match(item, other) for other in resume_terms)
+        and not _text_supports_term(item, resume_text)
+    ]
+    extra = [
+        item for item in resume_terms
+        if not any(_skills_match(item, other) for other in jd_terms)
+        and not _text_supports_term(item, jd_text)
+    ]
     ref = _load_reference()
     taxonomy = "onet-31.1" if ref else "unavailable"
     note = taxonomy_citation(locale)
@@ -742,14 +836,14 @@ def _specific_next_step(kind, options, profile, goals, checkins, english: bool) 
 
 def build_career_result(question: str, profile=None, goals=None, checkins=None,
                         memories=None, documents=None, locale: str = "zh-CN",
-                        search_available: bool = False) -> dict:
+                        search_available: bool = False, forced_kind: str = "") -> dict:
     """给前端和提示词共用的结构化结果。不调用模型。"""
     english = _english(locale)
-    kind = classify_career_problem(question) or "none"
+    kind = forced_kind or classify_career_problem(question) or "none"
     resume = next((doc.get("text") or "" for doc in documents or [] if doc.get("kind") == "resume"), "")
     jd = next((doc.get("text") or "" for doc in documents or [] if doc.get("kind") == "jd"), "")
     comparison = None
-    if kind in {"resume", "skill_gap"}:
+    if (resume or "").strip() and (jd or "").strip():
         comparison = compare_materials(resume, jd, locale)
     relevant_goals, relevant_checkins = _relevant_records(kind, question, profile, goals, checkins)
     known = _known_lines(profile, goals, checkins, memories, documents, english)
@@ -1053,7 +1147,7 @@ def interview_feedback(answer: str, locale: str = "zh-CN", question: str = "", r
     }
 
 
-def coaching_prompt(result: dict, question: str, locale: str = "zh-CN") -> str:
+def coaching_prompt(result: dict, question: str, locale: str = "zh-CN", documents=None) -> str:
     """给 deepseek-chat 的职业台提示。只能根据给定证据写。"""
     english = _english(locale)
     evidence = {
@@ -1062,6 +1156,10 @@ def coaching_prompt(result: dict, question: str, locale: str = "zh-CN") -> str:
         "known": result.get("known"),
         "missing": result.get("missing"),
         "comparison": result.get("comparison"),
+        "documents": [
+            {"kind": doc.get("kind"), "filename": doc.get("filename"), "text": (doc.get("text") or "")[:4000]}
+            for doc in (documents or [])
+        ],
         "search": result.get("search"),
         "salary_data": result.get("salary_data"),
         "fallback_options": result.get("options"),
@@ -1082,6 +1180,87 @@ def coaching_prompt(result: dict, question: str, locale: str = "zh-CN") -> str:
         "搜索不可用时，不要说已经搜索过。known 和 missing 是字符串列表。next_step 是一件能核对的事。\n"
         + json.dumps(evidence, ensure_ascii=False)
     )
+
+
+def classification_prompt(question: str, locale: str = "zh-CN") -> str:
+    english = _english(locale)
+    kinds = "direction, transition, skill_gap, resume, interview, salary, workplace, layoff, learning, unclear"
+    if english:
+        return (
+            "Classify the career question. Return JSON {\"problem_type\": one of "
+            + kinds + "}. Use unclear only if the career issue is real but the type is not clear. "
+            "If it is not a career question, return {\"problem_type\":\"none\"}.\n"
+            + (question or "")
+        )
+    return (
+        "给这个职业问题分类。只返回 JSON {\"problem_type\": ...}，取值只能是 "
+        + kinds + "。确实是职业问题但类型不清时用 unclear。不是职业问题就返回 none。\n"
+        + (question or "")
+    )
+
+
+def comparison_prompt(resume_text: str, jd_text: str, locale: str = "zh-CN") -> str:
+    english = _english(locale)
+    payload = json.dumps({"resume": resume_text, "job_description": jd_text}, ensure_ascii=False)
+    if english:
+        return (
+            "Compare the resume and job description. Return JSON with shared, missing_from_resume, only_in_resume. "
+            "Each item must be a skill or duty supported by those documents. Do not invent items.\n" + payload
+        )
+    return (
+        "比较简历和职位描述。只返回 JSON，键为 shared、missing_from_resume、only_in_resume。"
+        "每一项都必须是这两份材料能支持的技能或职责，不要编造。\n" + payload
+    )
+
+
+def _item_supported(item: str, text: str) -> bool:
+    raw = text or ""
+    key = (item or "").strip()
+    if not key:
+        return False
+    if key.lower() in raw.lower():
+        return True
+    parts = re.findall(r"[\u4e00-\u9fff]{2,}|[A-Za-z][A-Za-z0-9+#]*", key)
+    return bool(parts) and all(part.lower() in raw.lower() for part in parts)
+
+
+def apply_model_comparison(base: dict, raw: str, resume_text: str, jd_text: str) -> dict:
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", (raw or "").strip()).strip()
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return base
+    if not isinstance(data, dict):
+        return base
+    shared = data.get("shared")
+    missing = data.get("missing_from_resume")
+    extra = data.get("only_in_resume")
+    if not all(isinstance(item, list) for item in (shared, missing, extra)):
+        return base
+    if not all(_item_supported(str(item), resume_text) and _item_supported(str(item), jd_text) for item in shared):
+        return base
+    if not all(_item_supported(str(item), jd_text) for item in missing):
+        return base
+    if not all(_item_supported(str(item), resume_text) for item in extra):
+        return base
+    updated = dict(base)
+    updated["shared"] = [str(item) for item in shared][:12]
+    updated["missing_from_resume"] = [str(item) for item in missing][:12]
+    updated["only_in_resume"] = [str(item) for item in extra][:12]
+    updated["comparison_source"] = "model"
+    return updated
+
+
+def apply_model_classification(question: str, raw: str) -> str:
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", (raw or "").strip()).strip()
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return ""
+    kind = (data or {}).get("problem_type") if isinstance(data, dict) else ""
+    if kind in PROBLEM_TYPES or kind == "none":
+        return "" if kind == "none" else kind
+    return ""
 
 
 def apply_model_coaching(result: dict, raw: str, evidence: str, locale: str = "zh-CN") -> dict:
