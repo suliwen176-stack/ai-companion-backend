@@ -36,6 +36,7 @@ from career_coach import (
     classification_prompt,
     coaching_prompt,
     comparison_prompt,
+    documents_relevant_to_question,
     extract_document_text,
     interview_feedback,
     interview_question,
@@ -3158,7 +3159,9 @@ def _career_desk_result(client_id: str, question: str, locale: str) -> dict:
         if not kind:
             return fallback
         result["problem_type"] = kind
-        if resume and jd:
+        use_documents = documents_relevant_to_question(question, kind)
+        coach_documents = documents if use_documents else []
+        if use_documents and resume and jd:
             comparison = None
             try:
                 compared = client_chat.chat.completions.create(
@@ -3176,11 +3179,13 @@ def _career_desk_result(client_id: str, question: str, locale: str) -> dict:
                 print(f"[career] 材料对比不可用: {type(exc).__name__}", flush=True)
                 comparison = None
             result["comparison"] = comparison
+        elif not use_documents:
+            result["comparison"] = None
         def _coach_once():
             response = client_chat.chat.completions.create(
                 model="deepseek-chat",
                 messages=[
-                    {"role": "system", "content": coaching_prompt(result, question, locale, documents)},
+                    {"role": "system", "content": coaching_prompt(result, question, locale, coach_documents)},
                     {"role": "user", "content": question or ""},
                 ],
                 temperature=0.2,
@@ -3370,7 +3375,7 @@ def career_interview(req: CareerInterviewIn, request: Request):
             raw = (response.choices[0].message.content or "").strip()
             raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw).strip()
             data = json.loads(raw)
-            if not isinstance(data, dict) or not data.get("clear"):
+            if not isinstance(data, dict):
                 return unavailable
             blob = json.dumps(data, ensure_ascii=False)
             if re.search(r"\d+\s*(万|元)", blob) and not re.search(r"\d+\s*(万|元)", evidence):
@@ -3381,6 +3386,22 @@ def career_interview(req: CareerInterviewIn, request: Request):
             data["present"] = [item for item in present if isinstance(item, str)] if isinstance(present, list) else []
             data["missing"] = [item for item in missing if isinstance(item, str)] if isinstance(missing, list) else []
             data["relevance"] = relevance if relevance in ("related", "unclear", "unchecked") else "unchecked"
+            next_step = data.get("next_step") if isinstance(data.get("next_step"), str) else ""
+            clear = data.get("clear") if isinstance(data.get("clear"), str) else ""
+            # 模型漏写 clear 时，只要 present、missing 或 next_step 能用，就保留这次反馈
+            if not clear.strip():
+                if not (data["present"] or data["missing"] or next_step.strip()):
+                    return unavailable
+                bits = []
+                if data["present"]:
+                    bits.append(("Present: " if english else "已有：") + "、".join(data["present"]))
+                if data["missing"]:
+                    bits.append(("Missing: " if english else "还缺：") + "、".join(data["missing"]))
+                if next_step.strip():
+                    bits.append(next_step.strip())
+                clear = " ".join(bits)
+            data["clear"] = clear
+            data["next_step"] = next_step
             data["status"] = "success"
             data["locale"] = locale
             data["advice_source"] = "model"

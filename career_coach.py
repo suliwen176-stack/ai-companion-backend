@@ -867,12 +867,13 @@ def build_career_result(question: str, profile=None, goals=None, checkins=None,
     )
     # 职业台在模型不可用时只返回用户自己的记录，不把固定选项当成辅导。
     fact_lines = list(known)
-    for doc in documents or []:
-        text = (doc.get("text") or "").strip()
-        if not text:
-            continue
-        label = doc.get("kind") or "other"
-        fact_lines.append((f"{label}: " if english else f"{label}原文：") + text[:800])
+    if documents_relevant_to_question(question, kind):
+        for doc in documents or []:
+            text = (doc.get("text") or "").strip()
+            if not text:
+                continue
+            label = doc.get("kind") or "other"
+            fact_lines.append((f"{label}: " if english else f"{label}原文：") + text[:800])
     return {
         "problem_type": "none",
         "known": fact_lines,
@@ -1166,19 +1167,37 @@ def interview_feedback(answer: str, locale: str = "zh-CN", question: str = "", r
     }
 
 
+def documents_relevant_to_question(question: str, problem_type: str = "") -> bool:
+    """只有简历、职位描述，或明确提到这些材料的转型问题，才使用已上传文件。"""
+    text = question or ""
+    if re.search(
+        r"简历|履历|职位描述|岗位描述|岗位要求|职位要求|\bjd\b|resume|job description|\bcv\b",
+        text,
+        re.I,
+    ):
+        return True
+    kind = problem_type or ""
+    if kind in {"resume", "skill_gap"}:
+        return True
+    if kind == "transition" and re.search(r"简历|职位|材料|差距|补什么|缺什么|jd|resume|description", text, re.I):
+        return True
+    return False
+
+
 def coaching_prompt(result: dict, question: str, locale: str = "zh-CN", documents=None) -> str:
     """给 deepseek-chat 的职业台提示。只能根据给定证据写。"""
     english = _english(locale)
+    use_documents = documents_relevant_to_question(question, result.get("problem_type") or "")
     evidence = {
         "question": question,
         "problem_type": result.get("problem_type"),
         "known": result.get("known"),
         "missing": result.get("missing"),
-        "comparison": result.get("comparison"),
+        "comparison": result.get("comparison") if use_documents else None,
         "documents": [
             {"kind": doc.get("kind"), "filename": doc.get("filename"), "text": (doc.get("text") or "")[:4000]}
             for doc in (documents or [])
-        ],
+        ] if use_documents else [],
         "search": result.get("search"),
         "salary_data": result.get("salary_data"),
         "fallback_options": result.get("options"),
@@ -1188,14 +1207,18 @@ def coaching_prompt(result: dict, question: str, locale: str = "zh-CN", document
         return (
             "Write career coaching as one JSON object with keys problem_type, known, missing, options, next_step, clarifying_question. "
             "options must be a list of objects with option and tradeoff. "
-            "Use only the evidence, including uploaded document text. Do not invent an employer, salary, search result, or job count. "
+            "Use only the evidence. Use uploaded resume or job-description text only when it is included. "
+            "Do not redirect an unrelated offer, workplace, or layoff question to a saved job description. "
+            "Do not invent an employer, salary, search result, or job count. "
             "If the situation is unclear, ask one question about the user's situation. Do not ask them to pick a category. "
             "If search is unavailable, do not say a search was done. "
             "known and missing are lists of strings. next_step is one checkable action.\n"
             + json.dumps(evidence, ensure_ascii=False)
         )
     return (
-        "只根据下面的证据，包括上传材料原文，写一个 JSON 对象，键为 problem_type、known、missing、options、next_step、clarifying_question。"
+        "只根据下面的证据写一个 JSON 对象，键为 problem_type、known、missing、options、next_step、clarifying_question。"
+        "只有证据里给出了简历或职位描述原文时，才使用这些材料。"
+        "不要把无关的 offer、职场或离职问题转到已保存的职位描述上。"
         "options 是含 option 和 tradeoff 的列表。不要编造公司、薪资、搜索结果或岗位数量。"
         "情况不清时，只问一个关于对方处境的问题，不要让对方挑选分类。"
         "搜索不可用时，不要说已经搜索过。known 和 missing 是字符串列表。next_step 是一件能核对的事。\n"
@@ -1355,15 +1378,19 @@ def apply_model_classification(question: str, raw: str) -> str:
     return ""
 
 
-_GENERIC_COMPANY_TALK = re.compile(
-    r"目前|所在|面临|需要|涉及|计划|取决于|争取|对应|什么|以及|是否|"
-    r"岗位|离职|从事|转岗|机会|城市|可能|分别|至今|但|若|先|与|在|及|的|原|你"
-)
 _GENERIC_COMPANY_STEMS = {"科技", "网络", "咨询", "金融", "贸易", "建筑", "原", "本", "该", "贵"}
+# 动词、形容词、限定词不是公司名。只把剩下的专名当成雇主。
+_NON_EMPLOYER_STEM = re.compile(
+    r"要求|评估|接触|实际|具体|提供|签署|接受|对照|核对|确认|了解|面临|需要|"
+    r"涉及|计划|取决于|争取|对应|什么|以及|是否|可能|分别|至今|相关|目前|所在|"
+    r"这家|那家|一家|对方|现在|当前|目标|其他|别的|任何|所有|整个|各个|"
+    r"两个|三个|这个|那个|自己|我们|他们|加入|离开|进入|选择|比较|"
+    r"原|该|本|贵|你|我|但|若|先|与|在|及|的"
+)
 
 
 def _named_employers(text: str) -> list:
-    """只抽出真正的公司名。普通说法里的「公司」不算雇主。"""
+    """只抽出真正的公司名。动词、形容词、限定词加上「公司」不算雇主。"""
     names = []
     for match in re.finditer(r"([\u4e00-\u9fffA-Za-z0-9]{1,16})公司", text or ""):
         prefix = match.group(1)
@@ -1379,7 +1406,7 @@ def _named_employers(text: str) -> list:
         trimmed = re.sub(r"^(?:可以|应该|建议|去|到|加入|进入|应聘|面试)+", "", trimmed)
         if not trimmed or len(trimmed) < 2 or trimmed in _GENERIC_COMPANY_STEMS:
             continue
-        if _GENERIC_COMPANY_TALK.search(trimmed):
+        if _NON_EMPLOYER_STEM.search(trimmed) or _NON_EMPLOYER_STEM.search(prefix):
             continue
         names.append(trimmed + "公司")
     for match in re.finditer(r"([\u4e00-\u9fff]{2,16}有限公司)", text or ""):

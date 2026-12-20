@@ -1510,7 +1510,7 @@ class CompanionApiTests(unittest.TestCase):
         self.assertEqual(coach_calls["n"], 2)
         self.assertEqual(retried["advice_source"], "model")
         self.assertEqual(retried["next_step"], "今晚写一页绩效说明")
-        self.assertEqual(retried["comparison"]["shared"], ["Excel"])
+        self.assertIsNone(retried["comparison"])
 
         def _always_bad_coach(**kwargs):
             system = kwargs["messages"][0]["content"]
@@ -1534,8 +1534,37 @@ class CompanionApiTests(unittest.TestCase):
             }).json()
         self.assertEqual(kept["advice_source"], "unavailable")
         self.assertEqual(kept["problem_type"], "layoff")
-        self.assertEqual(kept["comparison"]["shared"], ["Excel"])
+        self.assertIsNone(kept["comparison"])
         self.assertEqual(kept["options"], [])
+
+        offer_prompts = []
+
+        def _offer(**kwargs):
+            system = kwargs["messages"][0]["content"]
+            if "给这个职业问题分类" in system or "Classify" in system:
+                return _reply_raw('{"problem_type":"salary"}')
+            if "比较简历和职位描述" in system or "Compare the resume" in system:
+                raise AssertionError("offer question should not compare saved documents")
+            offer_prompts.append(system)
+            payload = {
+                "problem_type": "salary",
+                "known": ["对方拿到了两个 offer，细节还没写"],
+                "missing": ["两个 offer 的岗位、地点和截止日期还没写"],
+                "options": [{"option": "先把两个 offer 的条件列成两列", "tradeoff": "还不能替对方做决定"}],
+                "next_step": "今晚把两个 offer 的岗位、地点和截止日期列成两列",
+                "clarifying_question": "",
+            }
+            return _reply_raw(json.dumps(payload, ensure_ascii=False))
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_offer):
+            offer = self.client.post("/api/career/analyze", headers=headers, json={
+                "question": "拿到两个offer怎么选",
+            }).json()
+        self.assertEqual(offer["advice_source"], "model")
+        self.assertTrue(offer_prompts)
+        self.assertNotIn("企业数字化 Excel SQL 流程", offer_prompts[0])
+        self.assertNotIn("财务分析 Excel 预算", offer_prompts[0])
+        self.assertNotIn("大客户经理", offer.get("next_step") or "")
 
         interview_prompts = []
 
@@ -1572,6 +1601,27 @@ class CompanionApiTests(unittest.TestCase):
         self.assertEqual(answered["present"], ["动作", "结果"])
         self.assertEqual(answered["missing"], [])
         self.assertEqual(answered["relevance"], "unchecked")
+
+        def _review_without_clear(**kwargs):
+            return _reply_raw(json.dumps({
+                "present": ["situation"],
+                "missing": ["result"],
+                "relevance": "related",
+                "next_step": "Answer again and add the result.",
+            }, ensure_ascii=False))
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_review_without_clear):
+            no_clear = self.client.post("/api/career/interview", headers=headers, json={
+                "action": "answer",
+                "question": "Tell me about a budget check.",
+                "answer": "I checked the hours.",
+                "locale": "en",
+            }).json()
+        self.assertEqual(no_clear["advice_source"], "model")
+        self.assertTrue(no_clear["clear"])
+        self.assertEqual(no_clear["present"], ["situation"])
+        self.assertEqual(no_clear["missing"], ["result"])
+        self.assertIn("not a prediction", no_clear["note"])
 
         def _truncated_english(**kwargs):
             self.assertGreaterEqual(kwargs.get("max_tokens") or 0, 400)

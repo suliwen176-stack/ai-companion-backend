@@ -144,13 +144,22 @@ class CareerCoachTests(unittest.TestCase):
         self.assertNotIn("Analyze", english["missing_from_resume"])
         from career_coach import coaching_prompt
         prompt = coaching_prompt(
-            {"problem_type": "transition", "known": [], "missing": [], "comparison": None,
+            {"problem_type": "resume", "known": [], "missing": [], "comparison": None,
              "search": "unavailable", "salary_data": "unavailable", "options": [], "next_step": ""},
-            "我想转做数据分析，需要补什么",
+            "这份简历和职位描述差在哪",
             "zh-CN",
             [{"kind": "resume", "filename": "r.txt", "text": "输出分析报告"}],
         )
         self.assertIn("输出分析报告", prompt)
+        offer_prompt = coaching_prompt(
+            {"problem_type": "salary", "known": [], "missing": [], "comparison": None,
+             "search": "unavailable", "salary_data": "unavailable", "options": [], "next_step": ""},
+            "拿到两个offer怎么选",
+            "zh-CN",
+            [{"kind": "jd", "filename": "jd.txt", "text": "开拓并维护重点客户，完成业绩目标"}],
+        )
+        self.assertNotIn("开拓并维护重点客户", offer_prompt)
+        self.assertNotIn("大客户经理", offer_prompt)
 
     def test_plain_text_extract_and_unsupported_type(self):
         self.assertIn("预算", extract_document_text("note.txt", "预算分析".encode()))
@@ -309,7 +318,13 @@ class CareerCoachTests(unittest.TestCase):
         self.assertNotIn("选项：", block)
         self.assertNotIn("下一步：", block)
         self.assertIn("已知：", block)
-        self.assertTrue(any("财务分析 Excel" in item for item in result["known"]))
+        self.assertFalse(any("财务分析 Excel" in item for item in result["known"]))
+        resume_result = build_career_result(
+            "这份简历和职位描述差在哪",
+            documents=[{"kind": "resume", "filename": "resume.txt", "text": "财务分析 Excel"}],
+            locale="zh-CN",
+        )
+        self.assertTrue(any("财务分析 Excel" in item for item in resume_result["known"]))
 
     def test_generic_company_phrases_are_not_treated_as_invented_employers(self):
         phrases = (
@@ -327,6 +342,13 @@ class CareerCoachTests(unittest.TestCase):
             "你目前在公司",
             "但转岗机会取决于公司",
             "你目前所在的公司",
+            "要求公司",
+            "评估公司",
+            "实际接触公司",
+            "具体公司",
+            "暂不签署，先要求公司提供协议全文",
+            "需要评估公司对此的接受程度",
+            "两个offer的具体公司",
         )
         base = build_career_result("公司让我签竞业协议，我该签吗", locale="zh-CN")
         evidence = "公司让我签竞业协议，我该签吗\n2018.07-至今 某科技公司 财务专员"
@@ -347,6 +369,15 @@ class CareerCoachTests(unittest.TestCase):
             "zh-CN",
         )
         self.assertEqual(invented["advice_source"], "unavailable")
+        tencent = apply_model_coaching(
+            base,
+            '{"known":["可以去腾讯公司试试"],"missing":[],'
+            '"options":[{"option":"先核对协议范围","tradeoff":"需要原文"}],'
+            '"next_step":"今晚把协议里的限制范围抄下来"}',
+            evidence,
+            "zh-CN",
+        )
+        self.assertEqual(tencent["advice_source"], "unavailable")
         listed = apply_model_coaching(
             base,
             '{"known":["简历投了很多都没有回复"],"missing":["还没列出投过的岗位"],'
