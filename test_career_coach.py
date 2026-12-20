@@ -493,6 +493,32 @@ class CareerCoachTests(unittest.TestCase):
         self.assertNotIn("提问者", rewritten["clarifying_question"])
         self.assertIn("你", rewritten["next_step"])
         self.assertEqual(address_as_user("用户留存还没写清", "zh-CN"), "用户留存还没写清")
+        unchanged = (
+            "没有用户研究经验",
+            "先确认你当前岗位能否接触到用户访谈、客服反馈或需求调研，并列出最近一个月可参与的一次真实用户沟通机会。",
+            "你目前的工作中，有没有机会直接接触用户访谈、客服反馈或需求调研？",
+            "先做一次小规模用户访谈并整理成研究笔记",
+            "系统学习用户研究方法并完成一个练习项目",
+            "在现有工作中争取参与用户调研或需求访谈",
+            "和领导沟通时，先问对方希望看到什么结果",
+            "对方公司",
+            "对方团队",
+            "如果对方是猎头",
+            "对方HR",
+            "用户画像和用户需求还没写清",
+        )
+        for phrase in unchanged:
+            self.assertEqual(address_as_user(phrase, "zh-CN"), phrase, phrase)
+        self.assertEqual(address_as_user("请对方补充两个offer的公司、岗位、薪资", "zh-CN"), "请你补充两个offer的公司、岗位、薪资")
+        self.assertEqual(address_as_user("对方拿到两个offer", "zh-CN"), "你拿到两个offer")
+        self.assertEqual(address_as_user("公司要求对方签署竞业协议", "zh-CN"), "公司要求你签署竞业协议")
+        self.assertEqual(address_as_user("用户拿到两个offer", "zh-CN"), "你拿到两个offer")
+        self.assertEqual(address_as_user("提问者在考虑", "zh-CN"), "你在考虑")
+        self.assertEqual(
+            address_as_user("Ask the candidate to list stakeholders.", "en"),
+            "List stakeholders.",
+        )
+        self.assertNotIn("Ask you", address_as_user("Ask the candidate to list stakeholders.", "en"))
         english = apply_model_coaching(
             base,
             '{"known":["the user has two offers"],"missing":["the candidate has not listed salary"],'
@@ -512,7 +538,8 @@ class CareerCoachTests(unittest.TestCase):
         }).lower()
         self.assertNotIn("the user", english_blob)
         self.assertNotIn("the candidate", english_blob)
-        self.assertIn("you", english["next_step"].lower())
+        self.assertNotIn("ask you", english["next_step"].lower())
+        self.assertEqual(english["next_step"], "List salary, location, and start date")
 
     def test_interview_question_survives_extra_fields_and_truncation(self):
         extra = parse_interview_question(

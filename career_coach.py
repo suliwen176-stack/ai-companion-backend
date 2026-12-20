@@ -1492,18 +1492,39 @@ def parse_interview_question(raw: str) -> str:
 
 
 def address_as_user(value, locale: str = "zh-CN"):
-    """把写给用户看的第三人称改成第二人称。只改人称和英文列表标点，不改其余句子。"""
+    """只改明确指向提问者的第三人称。产品词、对方公司或领导保持原样。"""
     english = _english(locale)
     if isinstance(value, str):
         text = value
         if english:
-            text = re.sub(r"\bthe candidate\b", "you", text, flags=re.I)
-            text = re.sub(r"\bthe user\b", "you", text, flags=re.I)
+            # 「Ask the candidate to ...」改成直接对读者说的祈使句，避免变成 Ask you
+            def _ask_reader(match):
+                rest = (match.group(1) or "").strip()
+                if not rest:
+                    return match.group(0)
+                return rest[0].upper() + rest[1:]
+            text = re.sub(
+                r"\bAsk the candidate to\s+(.+)",
+                _ask_reader,
+                text,
+                flags=re.I,
+            )
+            def _you(match, word):
+                return word[0].upper() + word[1:] if match.group(0)[0].isupper() else word
+            text = re.sub(r"\bthe user has\b", lambda m: _you(m, "you have"), text, flags=re.I)
+            text = re.sub(r"\bthe user is\b", lambda m: _you(m, "you are"), text, flags=re.I)
+            text = re.sub(r"\bthe user\b", lambda m: _you(m, "you"), text, flags=re.I)
+            text = re.sub(r"\bthe candidate has\b", lambda m: _you(m, "you have"), text, flags=re.I)
+            text = re.sub(r"\bthe candidate is\b", lambda m: _you(m, "you are"), text, flags=re.I)
+            text = re.sub(r"\bthe candidate\b", lambda m: _you(m, "you"), text, flags=re.I)
             text = text.replace("、", ", ")
         else:
             text = text.replace("提问者", "你")
-            text = re.sub(r"用户(?!留存|增长|画像|需求|体验)", "你", text)
-            text = text.replace("对方", "你")
+            # 只改明确指向提问者的说法。用户研究、用户访谈等产品词不动。
+            text = re.sub(r"用户(?=拿到|还没|尚未|目前|现在|需要|想要|希望|可以|应该)", "你", text)
+            text = re.sub(r"请对方", "请你", text)
+            text = re.sub(r"对方(?=拿到|补充|签署|在考虑)", "你", text)
+            text = re.sub(r"(要求|让|叫)对方", r"\1你", text)
         return text
     if isinstance(value, list):
         return [address_as_user(item, locale) for item in value]

@@ -1681,7 +1681,8 @@ class CompanionApiTests(unittest.TestCase):
         self.assertEqual(spoken["advice_source"], "model")
         self.assertNotIn("candidate", spoken["clear"].lower())
         self.assertNotIn("candidate", spoken["next_step"].lower())
-        self.assertIn("you", spoken["next_step"].lower())
+        self.assertNotIn("ask you", spoken["next_step"].lower())
+        self.assertEqual(spoken["next_step"], "Walk through the result.")
 
         def _truncated_english(**kwargs):
             self.assertGreaterEqual(kwargs.get("max_tokens") or 0, 400)
