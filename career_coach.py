@@ -866,7 +866,9 @@ def build_career_result(question: str, profile=None, goals=None, checkins=None,
             text = (doc.get("text") or "").strip()
             if not text:
                 continue
-            fact_lines.append(document_excerpt_label(doc.get("kind") or "other", english) + text[:800])
+            fact_lines.append(
+                document_excerpt_label(doc.get("kind") or "other", english) + concise_document_text(text)
+            )
     return {
         "problem_type": "none",
         "known": fact_lines,
@@ -1278,6 +1280,17 @@ def should_compare_saved_documents(question: str, problem_type: str = "", docume
     return "resume" in kinds and "jd" in kinds
 
 
+KNOWN_EXCERPT_LIMIT = 160
+
+
+def concise_document_text(text: str, limit: int = KNOWN_EXCERPT_LIMIT) -> str:
+    """页面上的材料摘录收成单行，过长时截断并加省略号。"""
+    value = re.sub(r"\s+", " ", (text or "").strip())
+    if len(value) <= limit:
+        return value
+    return value[: max(limit - 1, 1)].rstrip() + "…"
+
+
 def document_excerpt_label(kind: str, english: bool) -> str:
     """已知事实里的材料原文用可读名称，不用 jd 或 resume 这种内部代码。"""
     labels = {
@@ -1313,7 +1326,10 @@ def readable_known_lines(lines, locale: str = "zh-CN") -> list:
         text = re.sub(r"^jd:\s*", "Job description: ", text, flags=re.I)
         text = re.sub(r"^resume:\s*", "Resume: ", text, flags=re.I)
         text = re.sub(r"\b(?:pm_jd|finance_resume|resume|jd)\.txt\b", "", text, flags=re.I)
-        text = re.sub(r"\s{2,}", " ", text).strip()
+        text = re.sub(r"\s+", " ", text).strip()
+        excerpt = re.match(r"^(简历原文：|职位描述原文：|材料原文：|Resume: |Job description: |Document: )(.*)$", text)
+        if excerpt:
+            text = excerpt.group(1) + concise_document_text(excerpt.group(2))
         if text:
             cleaned.append(text)
     return cleaned
@@ -1448,6 +1464,12 @@ def jd_role_titles(jd_text: str) -> list:
         titles.append(match.group(1))
     for match in re.finditer(r"([\u4e00-\u9fff]{2,16}(?:经理|工程师|专员|总监|顾问))", text):
         titles.append(match.group(1))
+    for match in re.finditer(
+        r"\b([A-Za-z][A-Za-z0-9 /-]{1,48}?(?:manager|engineer|specialist|director|consultant))\b",
+        text,
+        re.I,
+    ):
+        titles.append(match.group(1).strip())
     extra = []
     for title in titles:
         mapped = _JD_TITLE_EN.get(title)
@@ -1461,6 +1483,44 @@ def jd_role_titles(jd_text: str) -> list:
         if item and item not in cleaned:
             cleaned.append(item)
     return cleaned
+
+
+_ROLE_STOPWORDS = {
+    "manager", "engineer", "specialist", "director", "consultant",
+    "senior", "junior", "lead", "the", "and", "for", "with",
+}
+
+
+def jd_matches_interview_role(jd_text: str, role: str) -> bool:
+    """已保存职位描述是否对得上这次面试指定的岗位。"""
+    asked = (role or "").strip()
+    jd = jd_text or ""
+    if not asked or not jd.strip():
+        return False
+    asked_l = asked.lower()
+    jd_l = jd.lower()
+    if asked_l in jd_l:
+        return True
+    for title in jd_role_titles(jd):
+        title_l = title.lower()
+        if not title_l:
+            continue
+        if title_l in asked_l or asked_l in title_l:
+            return True
+    tokens = re.findall(r"[a-z]{4,}", asked_l) + re.findall(r"[\u4e00-\u9fff]{2,}", asked)
+    distinctive = [token for token in tokens if token not in _ROLE_STOPWORDS]
+    return bool(distinctive) and all(token in jd_l or token in jd for token in distinctive)
+
+
+def interview_background_documents(documents, role: str) -> list:
+    """面试背景保留简历。指定了岗位时，只有对得上的职位描述才放进去。"""
+    asked = (role or "").strip()
+    kept = []
+    for doc in documents or []:
+        if doc.get("kind") == "jd" and asked and not jd_matches_interview_role(doc.get("text") or "", asked):
+            continue
+        kept.append(doc)
+    return kept
 
 
 def interview_question_leaves_requested_role(question: str, role: str, documents=None) -> bool:

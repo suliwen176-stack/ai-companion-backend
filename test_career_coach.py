@@ -11,7 +11,9 @@ from career_coach import (
     compare_materials,
     documents_relevant_to_question,
     extract_document_text,
+    interview_background_documents,
     interview_question_leaves_requested_role,
+    jd_matches_interview_role,
     join_interview_list,
     tidy_english_review_text,
     interview_feedback,
@@ -317,6 +319,46 @@ class CareerCoachTests(unittest.TestCase):
             "content marketing manager",
             finance_docs,
         ))
+        self.assertFalse(jd_matches_interview_role(finance_docs[1]["text"], "content marketing manager"))
+        self.assertTrue(jd_matches_interview_role(finance_docs[1]["text"], "product manager"))
+        self.assertEqual(
+            [doc["kind"] for doc in interview_background_documents(finance_docs, "content marketing manager")],
+            ["resume"],
+        )
+        self.assertEqual(
+            [doc["kind"] for doc in interview_background_documents(finance_docs, "product manager")],
+            ["resume", "jd"],
+        )
+        long_resume = "财务核算 " + ("跨部门沟通协作与研发费用归集。" * 20)
+        long_jd = "招聘财税数字化产品经理：" + ("产品需求调研与方案设计。" * 20)
+        long_docs = [
+            {"kind": "resume", "filename": "finance_resume.txt", "text": long_resume},
+            {"kind": "jd", "filename": "pm_jd.txt", "text": long_jd},
+        ]
+        long_known = build_career_result(
+            "这份简历和职位描述差在哪",
+            documents=long_docs,
+            locale="zh-CN",
+        )
+        excerpt_lines = [
+            line for line in long_known["known"]
+            if line.startswith("简历原文：") or line.startswith("职位描述原文：")
+        ]
+        self.assertEqual(len(excerpt_lines), 2)
+        for line in excerpt_lines:
+            body = line.split("：", 1)[1]
+            self.assertLessEqual(len(body), 160)
+            self.assertNotIn("\n", line)
+            self.assertTrue(body.endswith("…"))
+        long_prompt = coaching_prompt(
+            {"problem_type": "resume", "known": long_known["known"], "missing": [], "comparison": None,
+             "search": "unavailable", "salary_data": "unavailable", "options": [], "next_step": ""},
+            "这份简历和职位描述差在哪",
+            "zh-CN",
+            long_docs,
+        )
+        self.assertIn(long_resume, long_prompt)
+        self.assertIn(long_jd, long_prompt)
         overtime_prompt = coaching_prompt(
             {"problem_type": "workplace", "known": [], "missing": [], "comparison": None,
              "search": "unavailable", "salary_data": "unavailable", "options": [], "next_step": ""},

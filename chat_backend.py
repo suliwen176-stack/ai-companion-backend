@@ -47,6 +47,7 @@ from career_coach import (
     format_interview_clear,
     interview_feedback,
     interview_question,
+    interview_background_documents,
     interview_question_leaves_requested_role,
     is_career_question,
     join_interview_list,
@@ -3382,7 +3383,8 @@ def career_interview(req: CareerInterviewIn, request: Request):
         "question": req.question,
         "answer": req.answer,
         "candidate_background": [
-            {"kind": doc.get("kind"), "text": (doc.get("text") or "")[:2000]} for doc in documents
+            {"kind": doc.get("kind"), "text": (doc.get("text") or "")[:2000]}
+            for doc in interview_background_documents(documents, role)
         ],
         "background_note": (
             "Saved documents are candidate background only. They are not the interview role."

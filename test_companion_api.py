@@ -1423,6 +1423,10 @@ class CompanionApiTests(unittest.TestCase):
         self.assertTrue(any(item.startswith("简历原文：") for item in gap["known"]))
         self.assertTrue(any(item.startswith("职位描述原文：") for item in gap["known"]))
         self.assertFalse(any(item.startswith("resume原文：") or item.startswith("jd原文：") for item in gap["known"]))
+        for item in gap["known"]:
+            if item.startswith("简历原文：") or item.startswith("职位描述原文："):
+                self.assertLessEqual(len(item.split("：", 1)[1]), 160)
+                self.assertNotIn("\n", item)
         desk_guard.stop()
 
         captured = {}
@@ -2029,6 +2033,9 @@ class CompanionApiTests(unittest.TestCase):
             start_calls["n"] += 1
             self.assertIn("content marketing manager", system)
             self.assertIn("candidate background only", system)
+            self.assertNotIn("财税数字化产品经理", system)
+            self.assertNotIn("产品需求调研", system)
+            self.assertIn("8年科技企业财税与合规经验", system)
             if start_calls["n"] == 1:
                 return _reply_raw(
                     '{"question":"The role is a tax and finance digital product manager. '
@@ -2068,6 +2075,23 @@ class CompanionApiTests(unittest.TestCase):
         self.assertEqual(blocked["n"], 2)
         self.assertEqual(refused["advice_source"], "unavailable")
         self.assertEqual(refused["question"], "")
+
+        matched_prompts = []
+
+        def _matched_role(**kwargs):
+            matched_prompts.append(kwargs["messages"][0]["content"])
+            return _reply_raw('{"question":"Tell me about a product requirement you gathered."}')
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_matched_role):
+            matched = self.client.post("/api/career/interview", headers=headers, json={
+                "action": "start",
+                "role": "product manager",
+                "locale": "en",
+            }).json()
+        self.assertEqual(matched["advice_source"], "model")
+        self.assertTrue(matched_prompts)
+        self.assertIn("财税数字化产品经理", matched_prompts[0])
+        self.assertIn("产品需求调研", matched_prompts[0])
 
         def _punctuated_review(**kwargs):
             return _reply_raw(json.dumps({
@@ -2145,6 +2169,67 @@ class CompanionApiTests(unittest.TestCase):
         self.assertNotIn("social media Missing:", readable["clear"])
         self.assertNotIn("role Revise", readable["clear"])
         self.assertRegex(readable["clear"], r"Present: .+\.\nMissing: .+\.\nRevise your answer")
+
+    def test_analyze_known_excerpts_stay_concise(self):
+        registered = self._register(locale="zh-CN")
+        headers = self._auth(registered.json()["token"])
+        long_resume = "财务核算 " + ("跨部门沟通协作与研发费用归集。" * 20)
+        long_jd = "招聘财税数字化产品经理：" + ("产品需求调研与方案设计。" * 20)
+        self.client.post("/api/career/documents", headers=headers, json={
+            "kind": "resume", "filename": "finance_resume.txt", "text": long_resume,
+        })
+        self.client.post("/api/career/documents", headers=headers, json={
+            "kind": "jd", "filename": "pm_jd.txt", "text": long_jd,
+        })
+        prompts = []
+
+        def _gap(**kwargs):
+            system = kwargs["messages"][0]["content"]
+            if "给这个职业问题分类" in system or "Classify" in system:
+                return _reply_raw('{"problem_type":"transition"}')
+            if "比较简历和职位描述" in system or "Compare the resume" in system:
+                self.assertIn(long_resume, system)
+                self.assertIn(long_jd, system)
+                return _reply_raw(json.dumps({
+                    "shared": [{
+                        "item": "跨部门沟通协作",
+                        "resume_quote": "跨部门沟通协作",
+                        "jd_quote": "产品需求调研",
+                    }],
+                    "missing_from_resume": [],
+                    "only_in_resume": [],
+                }, ensure_ascii=False))
+            prompts.append(system)
+            payload = {
+                "problem_type": "transition",
+                "known": ["简历原文：" + long_resume, "职位描述原文：" + long_jd],
+                "missing": ["还没写产品需求调研的例子"],
+                "options": [{"option": "先对照已保存材料写下一项差距", "tradeoff": "还要补例子"}],
+                "next_step": "今晚对照已保存的简历和职位描述写下一项差距",
+                "clarifying_question": "",
+            }
+            return _reply_raw(json.dumps(payload, ensure_ascii=False))
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_gap):
+            gap = self.client.post("/api/career/analyze", headers=headers, json={
+                "question": "我想从财务转产品经理，差距在哪",
+            }).json()
+        self.assertEqual(gap["advice_source"], "model")
+        self.assertTrue(prompts)
+        self.assertIn(long_resume, prompts[0])
+        self.assertIn(long_jd, prompts[0])
+        excerpt_lines = [
+            item for item in gap.get("known") or []
+            if item.startswith("简历原文：") or item.startswith("职位描述原文：")
+        ]
+        self.assertTrue(excerpt_lines)
+        for item in excerpt_lines:
+            body = item.split("：", 1)[1]
+            self.assertLessEqual(len(body), 160)
+            self.assertNotIn("\n", item)
+            self.assertTrue(body.endswith("…"))
+            self.assertNotIn(long_resume, item)
+            self.assertNotIn(long_jd, item)
 
     def test_dashscope_base_stays_beijing_until_configured(self):
         previous = os.environ.pop("DASHSCOPE_HTTP_BASE", None)
