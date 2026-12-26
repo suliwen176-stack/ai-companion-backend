@@ -2231,6 +2231,125 @@ class CompanionApiTests(unittest.TestCase):
             self.assertNotIn(long_resume, item)
             self.assertNotIn(long_jd, item)
 
+    def test_career_search_runs_only_when_outside_facts_are_needed(self):
+        registered = self._register(locale="zh-CN")
+        headers = self._auth(registered.json()["token"])
+        previous = os.environ.get("TAVILY_API_KEY")
+        os.environ["TAVILY_API_KEY"] = "tvly-test-not-a-real-key"
+        search_calls = []
+
+        def _fake_search(query):
+            search_calls.append(query)
+            return (
+                "以下是联网搜索结果：\n"
+                "- 产品经理薪酬观察：一线城市产品经理年薪约 30 万到 45 万"
+                "（来源: https://example.com/pm-salary）"
+            )
+
+        def _salary_coach(**kwargs):
+            system = kwargs["messages"][0]["content"]
+            if "给这个职业问题分类" in system or "Classify" in system:
+                return _reply_raw('{"problem_type":"salary"}')
+            self.assertIn("https://example.com/pm-salary", system)
+            self.assertIn("年薪约 30 万到 45 万", system)
+            payload = {
+                "problem_type": "salary",
+                "known": ["来源写到一线城市产品经理年薪约 30 万到 45 万"],
+                "missing": ["你的城市和年限还没写"],
+                "options": [{"option": "先写下城市和年限再对照来源", "tradeoff": "还不能直接报价"}],
+                "next_step": "今晚写下城市和年限",
+                "clarifying_question": "",
+            }
+            return _reply_raw(json.dumps(payload, ensure_ascii=False))
+
+        try:
+            with patch.object(chat_backend, "search_web", side_effect=_fake_search), \
+                    patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_salary_coach):
+                salary = self.client.post("/api/career/analyze", headers=headers, json={
+                    "question": "产品经理现在的薪资大概多少",
+                }).json()
+            self.assertEqual(search_calls, ["产品经理现在的薪资大概多少"])
+            self.assertEqual(salary["search"], "available")
+            self.assertEqual(salary["search_sources"], [{
+                "title": "产品经理薪酬观察",
+                "url": "https://example.com/pm-salary",
+            }])
+            self.assertIn("联网搜索", salary["search_note"])
+            self.assertEqual(salary["salary_data"], "available")
+
+            search_calls.clear()
+
+            def _workplace(**kwargs):
+                system = kwargs["messages"][0]["content"]
+                if "给这个职业问题分类" in system or "Classify" in system:
+                    return _reply_raw('{"problem_type":"workplace"}')
+                if "以下是联网搜索结果" in system:
+                    raise AssertionError("workplace question should not include search results")
+                payload = {
+                    "problem_type": "workplace",
+                    "known": ["领导还没认可这次成绩"],
+                    "missing": ["还没写要给领导看的证据"],
+                    "options": [{"option": "先写一页绩效说明", "tradeoff": "对方仍可能不认同"}],
+                    "next_step": "今晚写一页绩效说明",
+                    "clarifying_question": "",
+                }
+                return _reply_raw(json.dumps(payload, ensure_ascii=False))
+
+            with patch.object(chat_backend, "search_web", side_effect=_fake_search), \
+                    patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_workplace):
+                workplace = self.client.post("/api/career/analyze", headers=headers, json={
+                    "question": "领导不认可我的成绩，怎么沟通",
+                }).json()
+            self.assertEqual(search_calls, [])
+            self.assertEqual(workplace["search"], "unavailable")
+            self.assertEqual(workplace["search_sources"], [])
+            self.assertEqual(workplace["salary_data"], "unavailable")
+
+            def _failed_search(query):
+                search_calls.append(query)
+                return "搜索失败：Timeout"
+
+            def _salary_without_sources(**kwargs):
+                system = kwargs["messages"][0]["content"]
+                if "给这个职业问题分类" in system or "Classify" in system:
+                    return _reply_raw('{"problem_type":"salary"}')
+                self.assertNotIn("https://example.com/pm-salary", system)
+                payload = {
+                    "problem_type": "salary",
+                    "known": ["还没有可用的外部薪资来源"],
+                    "missing": ["你的城市和年限还没写"],
+                    "options": [{"option": "先写下城市和年限", "tradeoff": "还不能对照外部数字"}],
+                    "next_step": "今晚写下城市和年限",
+                    "clarifying_question": "",
+                }
+                return _reply_raw(json.dumps(payload, ensure_ascii=False))
+
+            search_calls.clear()
+            with patch.object(chat_backend, "search_web", side_effect=_failed_search), \
+                    patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_salary_without_sources):
+                failed = self.client.post("/api/career/analyze", headers=headers, json={
+                    "question": "产品经理现在的薪资大概多少",
+                }).json()
+            self.assertEqual(failed["search"], "unavailable")
+            self.assertEqual(failed["search_sources"], [])
+            self.assertEqual(failed["salary_data"], "unavailable")
+
+            os.environ.pop("TAVILY_API_KEY", None)
+            search_calls.clear()
+            with patch.object(chat_backend, "search_web", side_effect=_fake_search), \
+                    patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_salary_without_sources):
+                missing_key = self.client.post("/api/career/analyze", headers=headers, json={
+                    "question": "产品经理现在的薪资大概多少",
+                }).json()
+            self.assertEqual(search_calls, [])
+            self.assertEqual(missing_key["search"], "unavailable")
+            self.assertEqual(missing_key["search_sources"], [])
+        finally:
+            if previous is None:
+                os.environ.pop("TAVILY_API_KEY", None)
+            else:
+                os.environ["TAVILY_API_KEY"] = previous
+
     def test_dashscope_base_stays_beijing_until_configured(self):
         previous = os.environ.pop("DASHSCOPE_HTTP_BASE", None)
         try:

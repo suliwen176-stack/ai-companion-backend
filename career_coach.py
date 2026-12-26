@@ -879,6 +879,7 @@ def build_career_result(question: str, profile=None, goals=None, checkins=None,
         "comparison": None,
         "search": "available" if search_available else "unavailable",
         "search_note": search_note,
+        "search_sources": [],
         "salary_data": "unavailable",
         "taxonomy_source": taxonomy_citation(locale),
         "advice_source": "unavailable",
@@ -1335,6 +1336,55 @@ def readable_known_lines(lines, locale: str = "zh-CN") -> list:
     return cleaned
 
 
+def career_needs_outside_facts(question: str, problem_type: str = "") -> bool:
+    """薪资、就业市场或当前岗位要求这类问题，才需要这次请求去查外部事实。"""
+    text = question or ""
+    kind = problem_type or ""
+    if kind == "salary":
+        return True
+    return bool(re.search(
+        r"薪资|工资|年薪|月薪|薪酬|涨薪|salary|compensation|\bpay\b|"
+        r"就业市场|招聘市场|市场行情|job market|"
+        r"岗位要求|职位要求|招聘要求|现在需要什么|current requirements|role requirements",
+        text,
+        re.I,
+    ))
+
+
+def parse_search_web_output(raw: str) -> list:
+    """从现有 search_web 返回的文字里取出标题、摘要和来源链接。"""
+    text = raw or ""
+    if "以下是联网搜索结果" not in text and "search results" not in text.lower():
+        return []
+    found = []
+    for match in re.finditer(r"^- (.+?)：(.*)（来源: (.*?)）\s*$", text, re.M):
+        title = match.group(1).strip()
+        snippet = match.group(2).strip()
+        url = match.group(3).strip()
+        if title or url:
+            found.append({"title": title, "url": url, "snippet": snippet})
+    return found
+
+
+def search_sources_for_client(parsed: list) -> list:
+    """给页面的来源列表，只保留标题和链接。"""
+    sources = []
+    for item in parsed or []:
+        url = (item.get("url") or "").strip()
+        if not url:
+            continue
+        sources.append({"title": (item.get("title") or "").strip(), "url": url})
+    return sources
+
+
+def sources_contain_salary(parsed: list) -> bool:
+    """只有返回的来源摘要里真有薪资数字时，才算有薪资来源。"""
+    blob = " ".join(
+        f"{item.get('title') or ''} {item.get('snippet') or ''}" for item in (parsed or [])
+    )
+    return bool(re.search(r"\d+(?:\.\d+)?\s*(?:万|元|k|K|千|USD|CNY|美元|人民币)", blob))
+
+
 def user_search_note(search_available: bool, english: bool) -> str:
     """给用户看的搜索说明，不写给模型的禁令。"""
     if search_available:
@@ -1572,6 +1622,8 @@ def coaching_prompt(result: dict, question: str, locale: str = "zh-CN", document
             for doc in used_documents
         ],
         "search": result.get("search"),
+        "search_sources": result.get("search_sources") or [],
+        "search_snippets": result.get("search_snippets") or [],
         "salary_data": result.get("salary_data"),
         "fallback_options": result.get("options"),
         "fallback_next_step": result.get("next_step"),
@@ -1588,6 +1640,7 @@ def coaching_prompt(result: dict, question: str, locale: str = "zh-CN", document
             "Write every user-facing sentence to the reader as you. Do not write the user, the candidate, or 对方. "
             "Use English punctuation in lists. "
             "If search is unavailable, do not say a search was done. "
+            "If search snippets are included, use only those sources and do not invent salaries, employers, or job counts. "
             "known and missing are lists of strings. next_step is one checkable action.\n"
             + json.dumps(evidence, ensure_ascii=False)
         )
@@ -1599,7 +1652,8 @@ def coaching_prompt(result: dict, question: str, locale: str = "zh-CN", document
         "options 是含 option 和 tradeoff 的列表。不要编造公司、薪资、搜索结果或岗位数量。"
         "情况不清时，只问一个关于你处境的问题，不要让你挑选分类。"
         "写给用户看的句子用「你」或不使用人称，不要写对方、用户、提问者。"
-        "搜索不可用时，不要说已经搜索过。known 和 missing 是字符串列表。next_step 是一件能核对的事。\n"
+        "搜索不可用时，不要说已经搜索过。如果证据里有搜索摘要，只使用这些来源，不要编造薪资、公司或岗位数量。"
+        "known 和 missing 是字符串列表。next_step 是一件能核对的事。\n"
         + json.dumps(evidence, ensure_ascii=False)
     )
 

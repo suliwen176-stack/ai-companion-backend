@@ -321,6 +321,17 @@ class CareerCoachTests(unittest.TestCase):
         ))
         self.assertFalse(jd_matches_interview_role(finance_docs[1]["text"], "content marketing manager"))
         self.assertTrue(jd_matches_interview_role(finance_docs[1]["text"], "product manager"))
+        from career_coach import career_needs_outside_facts, parse_search_web_output, sources_contain_salary
+        self.assertTrue(career_needs_outside_facts("产品经理现在的薪资大概多少", "salary"))
+        self.assertFalse(career_needs_outside_facts("领导不认可我的成绩，怎么沟通", "workplace"))
+        parsed = parse_search_web_output(
+            "以下是联网搜索结果：\n"
+            "- 产品经理薪酬观察：一线城市产品经理年薪约 30 万"
+            "（来源: https://example.com/pm-salary）"
+        )
+        self.assertEqual(parsed[0]["url"], "https://example.com/pm-salary")
+        self.assertTrue(sources_contain_salary(parsed))
+        self.assertEqual(parse_search_web_output("搜索失败：Timeout"), [])
         self.assertEqual(
             [doc["kind"] for doc in interview_background_documents(finance_docs, "content marketing manager")],
             ["resume"],

@@ -37,8 +37,12 @@ from career_coach import (
     classification_prompt,
     coaching_prompt,
     comparison_prompt,
+    career_needs_outside_facts,
     documents_relevant_to_question,
     extract_document_text,
+    parse_search_web_output,
+    search_sources_for_client,
+    sources_contain_salary,
     open_next_job_question,
     saved_documents_for_question,
     should_compare_saved_documents,
@@ -3141,7 +3145,7 @@ def _career_for_turn(client_id: str, question: str, locale: str) -> dict:
     documents = _career_documents(client_id)
     return build_career_result(
         question, profile, goals, _career_checkins(client_id), memories,
-        documents, locale, search_available=bool(tavily_key()),
+        documents, locale, search_available=False,
     )
 
 
@@ -3173,6 +3177,34 @@ def _career_desk_result(client_id: str, question: str, locale: str) -> dict:
         if not kind:
             return fallback
         result["problem_type"] = kind
+        # 只有这次真的搜到结果，才把搜索标成可用
+        result["search"] = "unavailable"
+        result["search_sources"] = []
+        result["search_snippets"] = []
+        result["salary_data"] = "unavailable"
+        result["search_note"] = user_search_note(False, (locale or "").lower().startswith("en"))
+        if career_needs_outside_facts(question, kind) and tavily_key():
+            try:
+                raw_search = search_web(question)
+            except Exception as exc:
+                print(f"[career] 搜索不可用: {type(exc).__name__}", flush=True)
+                raw_search = ""
+            parsed = parse_search_web_output(raw_search)
+            sources = search_sources_for_client(parsed)
+            if sources:
+                english_locale = (locale or "").lower().startswith("en")
+                result["search"] = "available"
+                result["search_sources"] = sources
+                result["search_snippets"] = parsed
+                result["search_note"] = user_search_note(True, english_locale)
+                if sources_contain_salary(parsed):
+                    result["salary_data"] = "available"
+        evidence_obj = json.loads(evidence)
+        evidence_obj["search"] = result.get("search")
+        evidence_obj["search_sources"] = result.get("search_sources") or []
+        evidence_obj["search_snippets"] = result.get("search_snippets") or []
+        evidence_obj["salary_data"] = result.get("salary_data")
+        evidence = json.dumps(evidence_obj, ensure_ascii=False)
         coach_documents = saved_documents_for_question(question, kind, documents)
         use_documents = bool(coach_documents)
         compare_documents = should_compare_saved_documents(question, kind, documents)
@@ -3189,6 +3221,10 @@ def _career_desk_result(client_id: str, question: str, locale: str) -> dict:
                 "checkins": _career_checkins(client_id),
                 "documents": [],
                 "known": result.get("known"),
+                "search": result.get("search"),
+                "search_sources": result.get("search_sources") or [],
+                "search_snippets": result.get("search_snippets") or [],
+                "salary_data": result.get("salary_data"),
             }, ensure_ascii=False)
         elif open_next_job_question(question):
             result["known"] = [
@@ -3237,6 +3273,10 @@ def _career_desk_result(client_id: str, question: str, locale: str) -> dict:
             kept = dict(fallback)
             kept["problem_type"] = result.get("problem_type") or fallback.get("problem_type")
             kept["comparison"] = result.get("comparison")
+            kept["search"] = result.get("search")
+            kept["search_note"] = result.get("search_note")
+            kept["search_sources"] = result.get("search_sources") or []
+            kept["salary_data"] = result.get("salary_data")
             return kept
         return coached
     except Exception as exc:
@@ -3245,6 +3285,10 @@ def _career_desk_result(client_id: str, question: str, locale: str) -> dict:
             kept = dict(fallback)
             kept["problem_type"] = result.get("problem_type")
             kept["comparison"] = result.get("comparison")
+            kept["search"] = result.get("search") or "unavailable"
+            kept["search_note"] = result.get("search_note") or fallback.get("search_note")
+            kept["search_sources"] = result.get("search_sources") or []
+            kept["salary_data"] = result.get("salary_data") or "unavailable"
             return kept
         return fallback
 
@@ -3366,6 +3410,12 @@ def analyze_career(req: CareerAnalyzeIn, request: Request):
             result["known"].append(label)
     result = steer_open_next_job_result(result, req.question, locale)
     result["known"] = readable_known_lines(result.get("known") or [], locale)
+    result["search_sources"] = result.get("search_sources") or []
+    if result.get("search") != "available" or not result["search_sources"]:
+        result["search"] = "unavailable"
+        result["search_sources"] = []
+        if result.get("salary_data") == "available" and not result["search_sources"]:
+            result["salary_data"] = "unavailable"
     result["search_note"] = user_search_note(result.get("search") == "available", english)
     if result.get("advice_source") == "model":
         result["advice_note"] = user_advice_note(english, result.get("comparison"))
