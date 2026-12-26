@@ -191,8 +191,19 @@ class CareerCoachTests(unittest.TestCase):
             ],
         )
         self.assertIn("财务核算 Excel", next_prompt)
-        self.assertIn("产品经理 需求分析", next_prompt)
+        self.assertNotIn("产品经理 需求分析", next_prompt)
+        self.assertIn("不要把已保存的职位描述当成已经选定的下一份工作", next_prompt)
         self.assertTrue(documents_relevant_to_question("我想离职但不知道下一份做什么", "direction"))
+        from career_coach import open_next_job_question, should_compare_saved_documents
+        self.assertTrue(open_next_job_question("我想离职但不知道下一份做什么"))
+        self.assertFalse(should_compare_saved_documents(
+            "我想离职但不知道下一份做什么",
+            "direction",
+            [
+                {"kind": "resume", "text": "财务核算 Excel"},
+                {"kind": "jd", "text": "产品经理 需求分析"},
+            ],
+        ))
         self.assertTrue(documents_relevant_to_question("这份简历和职位描述差在哪", "resume"))
         self.assertTrue(documents_relevant_to_question("请对照简历和职位描述看匹配度", "resume"))
         self.assertFalse(documents_relevant_to_question(
@@ -272,8 +283,23 @@ class CareerCoachTests(unittest.TestCase):
         self.assertIn("产品经理", gap_blob)
         self.assertIn("已上传的简历", gap_blob)
         self.assertIn("已上传的职位描述", gap_blob)
+        self.assertIn("简历原文：", gap_blob)
+        self.assertIn("职位描述原文：", gap_blob)
+        self.assertNotIn("resume原文：", gap_blob)
+        self.assertNotIn("jd原文：", gap_blob)
         self.assertNotIn("resume.txt", gap_blob)
         self.assertNotIn("jd.txt", gap_blob)
+        next_known = build_career_result(
+            "我想离职但不知道下一份做什么",
+            documents=finance_docs,
+            locale="zh-CN",
+        )
+        next_blob = " ".join(next_known["known"])
+        self.assertIn("财务核算", next_blob)
+        self.assertIn("简历原文：", next_blob)
+        self.assertNotIn("职位描述原文：", next_blob)
+        self.assertNotIn("产品经理经验优先", next_blob)
+        self.assertNotIn("jd原文：", next_blob)
         self.assertNotIn("finance_resume.txt", gap_blob)
         self.assertNotIn("pm_jd.txt", gap_blob)
         self.assertEqual(join_interview_list(["strategy.", "a campaign."], True), "strategy, a campaign")

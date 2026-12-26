@@ -39,6 +39,10 @@ from career_coach import (
     comparison_prompt,
     documents_relevant_to_question,
     extract_document_text,
+    open_next_job_question,
+    saved_documents_for_question,
+    should_compare_saved_documents,
+    steer_open_next_job_result,
     uploaded_document_label,
     format_interview_clear,
     interview_feedback,
@@ -3168,12 +3172,13 @@ def _career_desk_result(client_id: str, question: str, locale: str) -> dict:
         if not kind:
             return fallback
         result["problem_type"] = kind
-        use_documents = documents_relevant_to_question(question, kind, documents)
-        coach_documents = documents if use_documents else []
+        coach_documents = saved_documents_for_question(question, kind, documents)
+        use_documents = bool(coach_documents)
+        compare_documents = should_compare_saved_documents(question, kind, documents)
         if not use_documents:
             result["known"] = [
                 line for line in (result.get("known") or [])
-                if not re.search(r"已上传|Uploaded |原文：|resume\.txt|jd\.txt", str(line), re.I)
+                if not re.search(r"已上传|Uploaded |原文：|resume\.txt|jd\.txt|职位描述原文|简历原文", str(line), re.I)
             ]
             # 无关问题的核对证据也不带已保存材料原文
             evidence = json.dumps({
@@ -3184,7 +3189,13 @@ def _career_desk_result(client_id: str, question: str, locale: str) -> dict:
                 "documents": [],
                 "known": result.get("known"),
             }, ensure_ascii=False)
-        if use_documents and resume and jd:
+        elif open_next_job_question(question):
+            result["known"] = [
+                line for line in (result.get("known") or [])
+                if not re.search(r"职位描述|job description|\bjd\b|已上传的职位描述|Uploaded job description", str(line), re.I)
+            ]
+            result["comparison"] = None
+        if compare_documents and resume and jd:
             comparison = None
             try:
                 compared = client_chat.chat.completions.create(
@@ -3202,7 +3213,7 @@ def _career_desk_result(client_id: str, question: str, locale: str) -> dict:
                 print(f"[career] 材料对比不可用: {type(exc).__name__}", flush=True)
                 comparison = None
             result["comparison"] = comparison
-        elif not use_documents:
+        elif not compare_documents:
             result["comparison"] = None
         def _coach_once():
             response = client_chat.chat.completions.create(
@@ -3346,11 +3357,14 @@ def analyze_career(req: CareerAnalyzeIn, request: Request):
     english = (locale or "").lower().startswith("en")
     result["known"] = readable_known_lines(result.get("known") or [], locale)
     documents = _career_documents(user.client_id)
-    if documents_relevant_to_question(req.question, result.get("problem_type") or "", documents):
-        for doc in documents:
-            label = uploaded_document_label(doc.get("kind") or "other", english)
-            if label not in result["known"]:
-                result["known"].append(label)
+    used_documents = saved_documents_for_question(
+        req.question, result.get("problem_type") or "", documents)
+    for doc in used_documents:
+        label = uploaded_document_label(doc.get("kind") or "other", english)
+        if label not in result["known"]:
+            result["known"].append(label)
+    result = steer_open_next_job_result(result, req.question, locale)
+    result["known"] = readable_known_lines(result.get("known") or [], locale)
     result["search_note"] = user_search_note(result.get("search") == "available", english)
     if result.get("advice_source") == "model":
         result["advice_note"] = user_advice_note(english, result.get("comparison"))

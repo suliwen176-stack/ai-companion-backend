@@ -847,10 +847,10 @@ def build_career_result(question: str, profile=None, goals=None, checkins=None,
     if (resume or "").strip() and (jd or "").strip():
         comparison = compare_materials(resume, jd, locale)
     relevant_goals, relevant_checkins = _relevant_records(kind, question, profile, goals, checkins)
-    use_documents = documents_relevant_to_question(question, kind, documents)
+    used_documents = saved_documents_for_question(question, kind, documents)
     known = _known_lines(profile, goals, checkins, memories, documents, english)
-    if use_documents:
-        for doc in documents or []:
+    if used_documents:
+        for doc in used_documents:
             known.append(uploaded_document_label(doc.get("kind") or "other", english))
     missing = [] if kind == "none" else _missing_lines(kind, profile, goals, documents, english)
     options = [] if kind == "none" else _options(
@@ -861,13 +861,12 @@ def build_career_result(question: str, profile=None, goals=None, checkins=None,
     search_note = user_search_note(search_available, english)
     # 职业台在模型不可用时只返回用户自己的记录，不把固定选项当成辅导。
     fact_lines = list(known)
-    if documents_relevant_to_question(question, kind, documents):
-        for doc in documents or []:
+    if used_documents:
+        for doc in used_documents:
             text = (doc.get("text") or "").strip()
             if not text:
                 continue
-            label = doc.get("kind") or "other"
-            fact_lines.append((f"{label}: " if english else f"{label}原文：") + text[:800])
+            fact_lines.append(document_excerpt_label(doc.get("kind") or "other", english) + text[:800])
     return {
         "problem_type": "none",
         "known": fact_lines,
@@ -1239,6 +1238,56 @@ def documents_relevant_to_question(question: str, problem_type: str = "", docume
     return documents_cover_named_roles(text, documents)
 
 
+def asks_to_compare_uploaded_documents(question: str) -> bool:
+    """问题是否明确要求看简历、职位描述或对照匹配。"""
+    return bool(re.search(
+        r"简历|履历|职位描述|岗位描述|岗位要求|职位要求|匹配|对照|"
+        r"\bjd\b|resume|job description|\bcv\b|\bmatch(?:ing|ed)?\b|\bcompare\b",
+        question or "",
+        re.I,
+    ))
+
+
+def open_next_job_question(question: str) -> bool:
+    """只问下一份做什么、没有点名目标岗位、也没有要求对照已上传材料。"""
+    text = question or ""
+    if not re.search(r"下一份|next job", text, re.I):
+        return False
+    if named_roles_in_question(text):
+        return False
+    if asks_to_compare_uploaded_documents(text):
+        return False
+    return True
+
+
+def saved_documents_for_question(question: str, problem_type: str = "", documents=None) -> list:
+    """这次可以给用户和辅导用的已保存材料。开放的下一份问题只用简历作经历背景。"""
+    docs = list(documents or [])
+    if not documents_relevant_to_question(question, problem_type, docs):
+        return []
+    if open_next_job_question(question):
+        return [doc for doc in docs if doc.get("kind") == "resume"]
+    return docs
+
+
+def should_compare_saved_documents(question: str, problem_type: str = "", documents=None) -> bool:
+    """只有简历和职位描述都该用于这个问题时，才做对照。"""
+    if open_next_job_question(question):
+        return False
+    kinds = {doc.get("kind") for doc in saved_documents_for_question(question, problem_type, documents)}
+    return "resume" in kinds and "jd" in kinds
+
+
+def document_excerpt_label(kind: str, english: bool) -> str:
+    """已知事实里的材料原文用可读名称，不用 jd 或 resume 这种内部代码。"""
+    labels = {
+        "resume": ("Resume: ", "简历原文："),
+        "jd": ("Job description: ", "职位描述原文："),
+    }
+    english_label, chinese_label = labels.get(kind or "", ("Document: ", "材料原文："))
+    return english_label if english else chinese_label
+
+
 def uploaded_document_label(kind: str, english: bool) -> str:
     """页面上的已上传材料用可读名称，不带文件名。"""
     labels = {
@@ -1259,6 +1308,10 @@ def readable_known_lines(lines, locale: str = "zh-CN") -> list:
         text = re.sub(r"已上传\s*resume\s*:\s*\S+", "已上传的简历", text, flags=re.I)
         text = re.sub(r"Uploaded\s+jd\s*:\s*\S+", "Uploaded job description", text, flags=re.I)
         text = re.sub(r"Uploaded\s+resume\s*:\s*\S+", "Uploaded resume", text, flags=re.I)
+        text = re.sub(r"^jd原文：", "职位描述原文：", text)
+        text = re.sub(r"^resume原文：", "简历原文：", text)
+        text = re.sub(r"^jd:\s*", "Job description: ", text, flags=re.I)
+        text = re.sub(r"^resume:\s*", "Resume: ", text, flags=re.I)
         text = re.sub(r"\b(?:pm_jd|finance_resume|resume|jd)\.txt\b", "", text, flags=re.I)
         text = re.sub(r"\s{2,}", " ", text).strip()
         if text:
@@ -1271,6 +1324,44 @@ def user_search_note(search_available: bool, english: bool) -> str:
     if search_available:
         return "Web search is available for this request." if english else "这次可以使用联网搜索。"
     return "Web search is unavailable for this request." if english else "这次没有可用的联网搜索。"
+
+
+def exploratory_next_step(english: bool) -> str:
+    """开放的下一份问题若被带到已保存职位描述上，改成探索方向的下一步。"""
+    if english:
+        return "Tonight, write down two or three directions you want to explore, and one piece of experience you already have for each."
+    return "今晚写下两三个你想了解的方向，并各记一条你已有的相关经历。"
+
+
+def steer_open_next_job_result(result: dict, question: str, locale: str = "zh-CN") -> dict:
+    """开放的下一份问题不把已保存职位描述当成已选定的下一份工作。"""
+    if not open_next_job_question(question):
+        return result
+    english = _english(locale)
+    updated = dict(result)
+    updated["comparison"] = None
+    known = []
+    for line in updated.get("known") or []:
+        text = str(line)
+        if re.search(r"职位描述|job description|\bjd\b|已上传的职位描述|Uploaded job description", text, re.I):
+            continue
+        known.append(text)
+    updated["known"] = known
+    blob = " ".join([
+        str(updated.get("next_step") or ""),
+        str(updated.get("clarifying_question") or ""),
+        " ".join(str(item.get("option") or "") for item in (updated.get("options") or []) if isinstance(item, dict)),
+    ])
+    if re.search(r"职位描述|岗位描述|已上传的职位|job description|\bjd\b", blob, re.I):
+        updated["next_step"] = exploratory_next_step(english)
+        updated["options"] = []
+        updated["clarifying_question"] = (
+            "Which two directions do you want to look at first?"
+            if english else
+            "你想先了解哪两个方向？"
+        )
+    updated["advice_note"] = user_advice_note(english, None)
+    return updated
 
 
 def user_advice_note(english: bool, comparison=None) -> str:
@@ -1393,24 +1484,33 @@ def interview_question_leaves_requested_role(question: str, role: str, documents
 def coaching_prompt(result: dict, question: str, locale: str = "zh-CN", documents=None) -> str:
     """给 deepseek-chat 的职业台提示。只能根据给定证据写。"""
     english = _english(locale)
-    use_documents = documents_relevant_to_question(question, result.get("problem_type") or "", documents)
+    kind = result.get("problem_type") or ""
+    used_documents = saved_documents_for_question(question, kind, documents)
+    use_documents = bool(used_documents)
+    compare_documents = should_compare_saved_documents(question, kind, documents)
     known = list(result.get("known") or [])
     if not use_documents:
         # 无关问题不把已上传文件名或原文带进辅导证据
         known = [
             line for line in known
-            if not re.search(r"已上传|Uploaded |原文：|resume\.txt|jd\.txt", str(line), re.I)
+            if not re.search(r"已上传|Uploaded |原文：|resume\.txt|jd\.txt|职位描述原文|简历原文", str(line), re.I)
+        ]
+    elif open_next_job_question(question):
+        # 开放的下一份问题不把已保存职位描述当成已经选定的下一份工作
+        known = [
+            line for line in known
+            if not re.search(r"职位描述|job description|\bjd\b|已上传的职位描述|Uploaded job description", str(line), re.I)
         ]
     evidence = {
         "question": question,
         "problem_type": result.get("problem_type"),
         "known": known,
         "missing": result.get("missing"),
-        "comparison": result.get("comparison") if use_documents else None,
+        "comparison": result.get("comparison") if compare_documents else None,
         "documents": [
-            {"kind": doc.get("kind"), "filename": doc.get("filename"), "text": (doc.get("text") or "")[:4000]}
-            for doc in (documents or [])
-        ] if use_documents else [],
+            {"kind": doc.get("kind"), "text": (doc.get("text") or "")[:4000]}
+            for doc in used_documents
+        ],
         "search": result.get("search"),
         "salary_data": result.get("salary_data"),
         "fallback_options": result.get("options"),
@@ -1422,6 +1522,7 @@ def coaching_prompt(result: dict, question: str, locale: str = "zh-CN", document
             "options must be a list of objects with option and tradeoff. "
             "Use only the evidence. Use uploaded resume or job-description text only when it is included. "
             "Do not redirect an unrelated offer, workplace, or layoff question to a saved job description. "
+            "If the user asks what the next job should be and has not named a target role or asked to compare documents, do not treat a saved job description as the chosen next job. Use a resume only as experience background, and help the user explore directions. "
             "Do not invent an employer, salary, search result, or job count. "
             "If the situation is unclear, ask one question about your situation. Do not ask you to pick a category. "
             "Write every user-facing sentence to the reader as you. Do not write the user, the candidate, or 对方. "
@@ -1434,6 +1535,7 @@ def coaching_prompt(result: dict, question: str, locale: str = "zh-CN", document
         "只根据下面的证据写一个 JSON 对象，键为 problem_type、known、missing、options、next_step、clarifying_question。"
         "只有证据里给出了简历或职位描述原文时，才使用这些材料。"
         "不要把无关的 offer、职场或离职问题转到已保存的职位描述上。"
+        "如果用户只问下一份做什么，没有点名目标岗位，也没有要求对照材料，不要把已保存的职位描述当成已经选定的下一份工作。简历只作为经历背景，下一步帮用户探索方向。"
         "options 是含 option 和 tradeoff 的列表。不要编造公司、薪资、搜索结果或岗位数量。"
         "情况不清时，只问一个关于你处境的问题，不要让你挑选分类。"
         "写给用户看的句子用「你」或不使用人称，不要写对方、用户、提问者。"

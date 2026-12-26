@@ -1420,6 +1420,9 @@ class CompanionApiTests(unittest.TestCase):
         self.assertEqual(gap["advice_source"], "unavailable")
         self.assertIsNone(gap["comparison"])
         self.assertTrue(any("财务分析 Excel 预算" in item for item in gap["known"]))
+        self.assertTrue(any(item.startswith("简历原文：") for item in gap["known"]))
+        self.assertTrue(any(item.startswith("职位描述原文：") for item in gap["known"]))
+        self.assertFalse(any(item.startswith("resume原文：") or item.startswith("jd原文：") for item in gap["known"]))
         desk_guard.stop()
 
         captured = {}
@@ -1577,18 +1580,14 @@ class CompanionApiTests(unittest.TestCase):
             if "给这个职业问题分类" in system or "Classify" in system:
                 return _reply_raw('{"problem_type":"direction"}')
             if "比较简历和职位描述" in system or "Compare the resume" in system:
-                return _reply_raw(json.dumps({
-                    "shared": [{"item": "Excel", "resume_quote": "Excel", "jd_quote": "Excel"}],
-                    "missing_from_resume": [{"item": "SQL", "jd_quote": "SQL"}],
-                    "only_in_resume": [{"item": "预算", "resume_quote": "预算"}],
-                }, ensure_ascii=False))
+                raise AssertionError("open next-job question should not compare the saved JD")
             next_prompts.append(system)
             payload = {
                 "problem_type": "direction",
-                "known": ["已上传财务简历和职位描述"],
+                "known": ["简历原文：财务分析 Excel 预算", "jd原文：企业数字化 Excel SQL 流程"],
                 "missing": ["下一份工作的方向还没写清"],
-                "options": [{"option": "先对照已上传材料写下能带走的一项技能", "tradeoff": "还不能替对方选定下一份工作"}],
-                "next_step": "今晚写下简历里能带到下一份工作的一项技能",
+                "options": [{"option": "对照已上传的职位描述核对简历", "tradeoff": "还没选定方向"}],
+                "next_step": "对照已上传的职位描述，逐条核对简历中能证明的经历，并列出需要补齐的技能或项目证据。",
                 "clarifying_question": "",
             }
             return _reply_raw(json.dumps(payload, ensure_ascii=False))
@@ -1600,8 +1599,12 @@ class CompanionApiTests(unittest.TestCase):
         self.assertEqual(nxt["advice_source"], "model")
         self.assertTrue(next_prompts)
         self.assertIn("财务分析 Excel 预算", next_prompts[0])
-        self.assertIn("企业数字化 Excel SQL 流程", next_prompts[0])
-        self.assertEqual(nxt["comparison"]["shared"], ["Excel"])
+        self.assertNotIn("企业数字化 Excel SQL 流程", next_prompts[0])
+        self.assertIsNone(nxt["comparison"])
+        self.assertNotIn("职位描述", nxt.get("next_step") or "")
+        self.assertIn("方向", nxt.get("next_step") or "")
+        self.assertFalse(any("职位描述" in item or item.startswith("jd原文：") for item in nxt.get("known") or []))
+        self.assertTrue(any("简历" in item for item in nxt.get("known") or []))
 
         interview_prompts = []
 
