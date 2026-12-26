@@ -1205,7 +1205,7 @@ class CompanionApiTests(unittest.TestCase):
         self.assertNotIn("man", chat_backend.CHARACTERS)
         female_zh = {
             "zh-CN-XiaoxiaoNeural", "zh-TW-HsiaoChenNeural",
-            "zh-HK-HiuGaaiNeural", "zh-HK-HiuMaanNeural",
+            "en-US-AvaMultilingualNeural", "en-US-EmmaMultilingualNeural",
         }
         male_zh = {"zh-CN-YunyangNeural", "zh-TW-YunJheNeural", "zh-CN-YunjianNeural"}
         for char_id, config in chat_backend.CHARACTERS.items():
@@ -1229,15 +1229,24 @@ class CompanionApiTests(unittest.TestCase):
         self.assertEqual(len(en_voices), len(set(en_voices)))
         self.assertEqual(chat_backend.CHARACTERS["girl"]["voice"], "zh-CN-XiaoxiaoNeural")
         self.assertEqual(chat_backend.CHARACTERS["wan"]["voice"], "zh-TW-HsiaoChenNeural")
-        self.assertEqual(chat_backend.CHARACTERS["tong"]["voice"], "zh-HK-HiuGaaiNeural")
+        self.assertEqual(chat_backend.CHARACTERS["tong"]["voice"], "en-US-AvaMultilingualNeural")
         self.assertEqual(chat_backend.CHARACTERS["tong"]["rate"], "+1%")
+        self.assertEqual(chat_backend.CHARACTERS["tong"]["pitch"], "+0Hz")
         self.assertEqual(chat_backend.CHARACTERS["chen"]["voice"], "zh-TW-YunJheNeural")
-        self.assertEqual(chat_backend.CHARACTERS["shuang"]["voice"], "zh-HK-HiuMaanNeural")
+        self.assertEqual(chat_backend.CHARACTERS["shuang"]["voice"], "en-US-EmmaMultilingualNeural")
         self.assertEqual(chat_backend.CHARACTERS["shuang"]["rate"], "+2%")
+        self.assertEqual(chat_backend.CHARACTERS["shuang"]["pitch"], "-4Hz")
         self.assertEqual(chat_backend.CHARACTERS["an"]["voice"], "zh-CN-YunyangNeural")
+        self.assertEqual(chat_backend.CHARACTERS["girl"]["voice_en"], "en-US-AvaNeural")
+        self.assertEqual(chat_backend.CHARACTERS["wan"]["voice_en"], "en-US-MichelleNeural")
+        self.assertEqual(chat_backend.CHARACTERS["tong"]["voice_en"], "en-US-EmmaNeural")
+        self.assertEqual(chat_backend.CHARACTERS["chen"]["voice_en"], "en-US-AndrewNeural")
+        self.assertEqual(chat_backend.CHARACTERS["shuang"]["voice_en"], "en-US-AriaNeural")
+        self.assertEqual(chat_backend.CHARACTERS["an"]["voice_en"], "en-US-BrianNeural")
         self.assertNotIn("zh-TW-HsiaoYuNeural", zh_voices)
         self.assertNotIn("zh-CN-XiaoyiNeural", zh_voices)
         self.assertNotIn("zh-CN-YunxiaNeural", zh_voices)
+        self.assertFalse(any(voice.startswith("zh-HK-") for voice in zh_voices))
         self.assertEqual(
             chat_backend.CHARACTERS["tong"]["preview"],
             "昨天说好的那一小步，做了吗？做了就值得记一笔。",

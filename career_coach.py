@@ -1474,16 +1474,26 @@ def search_sources_for_client(parsed: list) -> list:
     return sources
 
 
+_PAY_WORD = re.compile(r"年薪|月薪|薪资|工资|薪酬|薪水|salary|compensation|\bpay\b", re.I)
+_NOT_PAY_AFTER = re.compile(r"^\s*(?:名|人|员工|下载|浏览|次)")
 _SALARY_FIGURE = re.compile(
-    r"(?:(?:年薪|月薪|薪资|工资|薪酬|salary|compensation|pay)\s*(?:约|大约|around|about)?\s*)?"
-    r"\d+(?:\.\d+)?\s*(?:万|元|k|K|千|USD|CNY|美元|人民币)"
-    r"(?:\s*(?:到|至|-|–|—|~)\s*\d+(?:\.\d+)?\s*(?:万|元|k|K|千|USD|CNY|美元|人民币)?)?",
+    r"(?:(?:年薪|月薪|薪资|工资|薪酬|薪水)\s*(?:约|大约)?\s*|"
+    r"(?:salary(?:\s+range)?|compensation|pay)\s*(?:is|of|around|about)?\s*)?"
+    r"\d+(?:\.\d+)?\s*(?:万|元|千|[kK])"
+    r"(?:\s*(?:到|至|to|-|–|—|~)\s*\d+(?:\.\d+)?\s*(?:万|元|千|[kK])?)?"
+    r"(?:\s*(?:USD|CNY|美元|人民币))?",
     re.I,
 )
 
 
+def _snippet_ties_number_to_pay(snippet: str, start: int, end: int) -> bool:
+    """同一段摘要里，这个数字附近要有薪资说法。"""
+    window = snippet[max(0, start - 28):min(len(snippet), end + 16)]
+    return bool(_PAY_WORD.search(window))
+
+
 def salary_figures_from_sources(parsed: list) -> list:
-    """从这次返回的搜索摘要里原样抄出薪资文字，不改写成新数字。"""
+    """只抄和薪资说法绑在一起的数字。人数、下载量这类数字不算薪资。"""
     found = []
     seen = set()
     for item in parsed or []:
@@ -1492,8 +1502,15 @@ def salary_figures_from_sources(parsed: list) -> list:
         url = (item.get("url") or "").strip()
         for match in _SALARY_FIGURE.finditer(snippet):
             figure = match.group(0).strip()
+            if not figure or not re.search(r"\d", figure):
+                continue
+            # 后面跟着名、人、员工、下载、浏览、次的，不是薪资
+            if _NOT_PAY_AFTER.search(snippet[match.end():]):
+                continue
+            if not _snippet_ties_number_to_pay(snippet, match.start(), match.end()):
+                continue
             key = (figure, url)
-            if not figure or key in seen:
+            if key in seen:
                 continue
             seen.add(key)
             found.append({

@@ -378,6 +378,31 @@ class CareerCoachTests(unittest.TestCase):
             "url": "https://example.com/role",
             "snippet": "需要产品需求调研和跨部门沟通",
         }]), [])
+        self.assertEqual(salary_figures_from_sources([{
+            "title": "公司介绍",
+            "url": "https://example.com/company",
+            "snippet": "该公司有 3万 名员工，成立于 2018 年",
+        }]), [])
+        self.assertEqual(salary_figures_from_sources([{
+            "title": "应用数据",
+            "url": "https://example.com/app",
+            "snippet": "下载量达到 10k，页面浏览 5千",
+        }]), [])
+        self.assertEqual(salary_figures_from_sources([{
+            "title": "团队介绍",
+            "url": "https://example.com/team",
+            "snippet": "团队规模 8千人",
+        }]), [])
+        ranged = salary_figures_from_sources([{
+            "title": "Pay range",
+            "url": "https://example.com/pay",
+            "snippet": "The salary range is 80k to 120k USD",
+        }])
+        self.assertEqual(len(ranged), 1)
+        self.assertEqual(ranged[0]["figure"], "salary range is 80k to 120k USD")
+        self.assertIn("80k to 120k USD", ranged[0]["figure"])
+        self.assertNotEqual(ranged[0]["figure"], "80k")
+        self.assertNotEqual(ranged[0]["figure"], "120k")
         self.assertEqual(parse_search_web_output("搜索失败：Timeout"), [])
         self.assertEqual(
             [doc["kind"] for doc in interview_background_documents(finance_docs, "content marketing manager")],
