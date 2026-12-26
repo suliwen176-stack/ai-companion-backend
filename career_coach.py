@@ -1342,10 +1342,15 @@ def career_needs_outside_facts(question: str, problem_type: str = "") -> bool:
     kind = problem_type or ""
     if kind == "salary":
         return True
+    # 「现在需要什么」只有问到岗位、工作、技能或招聘要求时，才算要查外部事实
+    if re.search(r"现在需要什么|current requirements", text, re.I) and re.search(
+        r"岗位|职位|工作|技能|招聘|role|job|skill|hiring", text, re.I
+    ):
+        return True
     return bool(re.search(
         r"薪资|工资|年薪|月薪|薪酬|涨薪|salary|compensation|\bpay\b|"
         r"就业市场|招聘市场|市场行情|job market|"
-        r"岗位要求|职位要求|招聘要求|现在需要什么|current requirements|role requirements",
+        r"岗位要求|职位要求|招聘要求|role requirements",
         text,
         re.I,
     ))
@@ -1357,9 +1362,19 @@ def parse_search_web_output(raw: str) -> list:
     if "以下是联网搜索结果" not in text and "search results" not in text.lower():
         return []
     found = []
-    for match in re.finditer(r"^- (.+?)：(.*)（来源: (.*?)）\s*$", text, re.M):
+    # 摘要里若还有换行，先并回同一条，再取标题和来源
+    joined = []
+    for line in text.splitlines():
+        if line.startswith("- ") or not joined:
+            joined.append(line)
+        else:
+            joined[-1] += " " + line.strip()
+    for line in joined:
+        match = re.match(r"^- (.+?)：(.*)（来源: (.*?)）\s*$", line)
+        if not match:
+            continue
         title = match.group(1).strip()
-        snippet = match.group(2).strip()
+        snippet = re.sub(r"\s+", " ", match.group(2)).strip()
         url = match.group(3).strip()
         if title or url:
             found.append({"title": title, "url": url, "snippet": snippet})
@@ -1477,13 +1492,40 @@ def _end_sentence(text: str, english: bool) -> str:
     return value if value[-1] in "。！？" else value + "。"
 
 
+def _split_review_sentences(text: str, english: bool) -> str:
+    """没有已有/还缺数组时，把模型原文按句子拆成多行，不补写新内容。"""
+    value = (text or "").strip()
+    if not value:
+        return ""
+    if english:
+        pieces = re.split(r"(?<=[.!?])\s+", value)
+    else:
+        pieces = re.split(r"(?<=[。！？])\s*", value)
+    lines = [piece.strip() for piece in pieces if piece.strip()]
+    return "\n".join(lines) if lines else value
+
+
 def format_interview_clear(clear: str, present, missing, next_step: str, english: bool) -> str:
     """把面试反馈拆成已有、还缺和下一步，避免几段话挤在一起。"""
     existing = (clear or "").strip()
-    labeled = bool(re.search(r"\bPresent:|\bMissing:|已有：|还缺：", existing))
-    run_together = labeled and "\n" not in existing
-    if existing and not run_together and not labeled:
-        return tidy_english_review_text(existing) if english else existing
+    if english:
+        existing = tidy_english_review_text(existing)
+    # 模型给了已有或还缺时，按这些数组重写成单独的行，不沿用挤在一起的原文
+    if present or missing:
+        parts = []
+        if present:
+            joined = join_interview_list(present, english)
+            parts.append(_end_sentence(("Present: " if english else "已有：") + joined, english))
+        if missing:
+            joined = join_interview_list(missing, english)
+            parts.append(_end_sentence(("Missing: " if english else "还缺：") + joined, english))
+        step = (next_step or "").strip()
+        if step:
+            parts.append(_end_sentence(step, english))
+        if parts:
+            return "\n".join(parts)
+    if existing:
+        return _split_review_sentences(existing, english)
     parts = []
     if present:
         joined = join_interview_list(present, english)

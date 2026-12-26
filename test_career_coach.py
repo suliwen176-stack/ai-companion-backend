@@ -324,6 +324,35 @@ class CareerCoachTests(unittest.TestCase):
         from career_coach import career_needs_outside_facts, parse_search_web_output, sources_contain_salary
         self.assertTrue(career_needs_outside_facts("产品经理现在的薪资大概多少", "salary"))
         self.assertFalse(career_needs_outside_facts("领导不认可我的成绩，怎么沟通", "workplace"))
+        self.assertFalse(career_needs_outside_facts("我现在需要什么帮助", "unclear"))
+        self.assertTrue(career_needs_outside_facts("产品经理现在需要什么技能", "skill_gap"))
+        multiline = parse_search_web_output(
+            "以下是联网搜索结果：\n"
+            "- 产品经理薪酬观察：一线城市\n产品经理年薪约 30 万"
+            "（来源: https://example.com/pm-salary）"
+        )
+        self.assertEqual(multiline[0]["url"], "https://example.com/pm-salary")
+        self.assertIn("年薪约 30 万", multiline[0]["snippet"])
+        from career_coach import format_interview_clear
+        rebuilt = format_interview_clear(
+            "回答提到了核对材料，但还没有写结果。",
+            ["核对材料"],
+            ["结果"],
+            "再答一次并补上结果。",
+            False,
+        )
+        self.assertEqual(
+            rebuilt,
+            "已有：核对材料。\n还缺：结果。\n再答一次并补上结果。",
+        )
+        split = format_interview_clear(
+            "回答提到了核对材料。还没有写结果。请再答一次。",
+            [],
+            [],
+            "",
+            False,
+        )
+        self.assertEqual(split, "回答提到了核对材料。\n还没有写结果。\n请再答一次。")
         parsed = parse_search_web_output(
             "以下是联网搜索结果：\n"
             "- 产品经理薪酬观察：一线城市产品经理年薪约 30 万"

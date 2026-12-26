@@ -1904,7 +1904,10 @@ class CompanionApiTests(unittest.TestCase):
             }).json()
         self.assertEqual(review_calls["n"], 2)
         self.assertEqual(reviewed["advice_source"], "model")
-        self.assertEqual(reviewed["clear"], "The answer named an action.")
+        self.assertEqual(
+            reviewed["clear"],
+            "Present: action.\nMissing: result.\nAnswer again and add the result.",
+        )
         self.assertIsNone(re.search(r"[\u4e00-\u9fff]", json.dumps(reviewed, ensure_ascii=False)))
 
         blocked_review = {"n": 0}
@@ -2131,7 +2134,9 @@ class CompanionApiTests(unittest.TestCase):
             }).json()
         self.assertEqual(cleaned["advice_source"], "model")
         self.assertNotIn(".,", cleaned["clear"])
-        self.assertIn("strategy, You do not describe", cleaned["clear"])
+        self.assertIn("Present: strategy.", cleaned["clear"])
+        self.assertIn("Missing: result.", cleaned["clear"])
+        self.assertIn("\n", cleaned["clear"])
 
         def _run_together_review(**kwargs):
             return _reply_raw(json.dumps({
@@ -2276,6 +2281,26 @@ class CompanionApiTests(unittest.TestCase):
             }])
             self.assertIn("联网搜索", salary["search_note"])
             self.assertEqual(salary["salary_data"], "available")
+            self.assertNotIn("search_snippets", salary)
+
+            search_calls.clear()
+
+            def _newline_search(query):
+                search_calls.append(query)
+                return (
+                    "以下是联网搜索结果：\n"
+                    "- 产品经理薪酬观察：一线城市\n产品经理年薪约 30 万到 45 万"
+                    "（来源: https://example.com/pm-salary）"
+                )
+
+            with patch.object(chat_backend, "search_web", side_effect=_newline_search), \
+                    patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_salary_coach):
+                multiline = self.client.post("/api/career/analyze", headers=headers, json={
+                    "question": "产品经理现在的薪资大概多少",
+                }).json()
+            self.assertEqual(multiline["search"], "available")
+            self.assertEqual(multiline["search_sources"][0]["url"], "https://example.com/pm-salary")
+            self.assertNotIn("search_snippets", multiline)
 
             search_calls.clear()
 
@@ -2304,6 +2329,16 @@ class CompanionApiTests(unittest.TestCase):
             self.assertEqual(workplace["search"], "unavailable")
             self.assertEqual(workplace["search_sources"], [])
             self.assertEqual(workplace["salary_data"], "unavailable")
+
+            search_calls.clear()
+            with patch.object(chat_backend, "search_web", side_effect=_fake_search), \
+                    patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_workplace):
+                help_ask = self.client.post("/api/career/analyze", headers=headers, json={
+                    "question": "我现在需要什么帮助",
+                }).json()
+            self.assertEqual(search_calls, [])
+            self.assertEqual(help_ask["search"], "unavailable")
+            self.assertNotIn("search_snippets", help_ask)
 
             def _failed_search(query):
                 search_calls.append(query)

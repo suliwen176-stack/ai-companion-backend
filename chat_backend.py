@@ -1043,8 +1043,13 @@ def search_web(query: str) -> str:
         results = resp.json().get("results", [])
         if not results:
             return "没有搜索到相关结果。"
-        lines = [f"- {x.get('title', '')}：{str(x.get('content', ''))[:200]}"
-                 f"（来源: {x.get('url', '')}）" for x in results[:4]]
+        lines = []
+        for item in results[:4]:
+            # 摘要里的换行会拆坏后面的来源解析，先收成单行
+            snippet = re.sub(r"\s+", " ", str(item.get("content", ""))).strip()[:200]
+            lines.append(
+                f"- {item.get('title', '')}：{snippet}（来源: {item.get('url', '')}）"
+            )
         return "以下是联网搜索结果：\n" + "\n".join(lines)
     except Exception as e:
         return f"搜索失败：{type(e).__name__}: {e}"
@@ -3419,6 +3424,8 @@ def analyze_career(req: CareerAnalyzeIn, request: Request):
     result["search_note"] = user_search_note(result.get("search") == "available", english)
     if result.get("advice_source") == "model":
         result["advice_note"] = user_advice_note(english, result.get("comparison"))
+    # 摘要只给模型看，不回给页面
+    result.pop("search_snippets", None)
     return result
 
 
