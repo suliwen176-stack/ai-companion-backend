@@ -1921,6 +1921,183 @@ class CompanionApiTests(unittest.TestCase):
         self.assertEqual(refused["advice_source"], "unavailable")
         self.assertEqual(refused["clear"], "")
 
+    def test_named_gap_uses_matching_saved_documents(self):
+        registered = self._register(locale="zh-CN")
+        headers = self._auth(registered.json()["token"])
+        self.client.post("/api/career/documents", headers=headers, json={
+            "kind": "resume", "filename": "resume.txt",
+            "text": "8年科技企业财税与合规经验，熟悉研发费用归集、高新申报、财务核算、跨部门沟通协作。",
+        })
+        self.client.post("/api/career/documents", headers=headers, json={
+            "kind": "jd", "filename": "jd.txt",
+            "text": "招聘财税数字化产品经理：要求具备产品需求调研、方案设计、跨部门沟通协作、熟悉SQL和原型文档编写，有产品经理经验优先。",
+        })
+        prompts = []
+
+        def _gap(**kwargs):
+            system = kwargs["messages"][0]["content"]
+            if "给这个职业问题分类" in system or "Classify" in system:
+                return _reply_raw('{"problem_type":"transition"}')
+            if "比较简历和职位描述" in system or "Compare the resume" in system:
+                return _reply_raw(json.dumps({
+                    "shared": [{
+                        "item": "跨部门沟通协作",
+                        "resume_quote": "跨部门沟通协作",
+                        "jd_quote": "跨部门沟通协作",
+                    }],
+                    "missing_from_resume": [{
+                        "item": "熟悉SQL",
+                        "jd_quote": "熟悉SQL",
+                    }],
+                    "only_in_resume": [{
+                        "item": "财务核算",
+                        "resume_quote": "财务核算",
+                    }],
+                }, ensure_ascii=False))
+            prompts.append(system)
+            payload = {
+                "problem_type": "transition",
+                "known": ["已保存财务简历和产品经理职位描述"],
+                "missing": ["还没写产品需求调研的例子"],
+                "options": [{"option": "先对照已保存材料写下一项差距", "tradeoff": "还要补例子"}],
+                "next_step": "今晚对照已保存的简历和职位描述写下一项差距",
+                "clarifying_question": "",
+            }
+            return _reply_raw(json.dumps(payload, ensure_ascii=False))
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_gap):
+            gap = self.client.post("/api/career/analyze", headers=headers, json={
+                "question": "我想从财务转产品经理，差距在哪",
+            }).json()
+        self.assertEqual(gap["advice_source"], "model")
+        self.assertTrue(prompts)
+        self.assertIn("财务核算", prompts[0])
+        self.assertIn("财税数字化产品经理", prompts[0])
+        self.assertEqual(gap["comparison"]["shared"], ["跨部门沟通协作"])
+        self.assertNotIn("自己找", gap.get("next_step") or "")
+
+        def _offer(**kwargs):
+            system = kwargs["messages"][0]["content"]
+            if "给这个职业问题分类" in system or "Classify" in system:
+                return _reply_raw('{"problem_type":"direction"}')
+            if "比较简历和职位描述" in system or "Compare the resume" in system:
+                raise AssertionError("offer question should not compare saved documents")
+            payload = {
+                "problem_type": "salary",
+                "known": ["你拿到了两个 offer，细节还没写"],
+                "missing": ["两个 offer 的岗位和截止日期还没写"],
+                "options": [{"option": "先把两个 offer 的条件列成两列", "tradeoff": "还不能替你做决定"}],
+                "next_step": "今晚把两个 offer 的岗位和截止日期列成两列",
+                "clarifying_question": "",
+            }
+            return _reply_raw(json.dumps(payload, ensure_ascii=False))
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_offer):
+            offer = self.client.post("/api/career/analyze", headers=headers, json={
+                "question": "拿到两个offer怎么选",
+            }).json()
+        self.assertEqual(offer["advice_source"], "model")
+        self.assertIsNone(offer["comparison"])
+        self.assertFalse(any("jd.txt" in item or "resume.txt" in item for item in offer.get("known") or []))
+
+    def test_interview_keeps_requested_role_and_cleans_english_lists(self):
+        registered = self._register(locale="en")
+        headers = self._auth(registered.json()["token"])
+        self.client.post("/api/career/documents", headers=headers, json={
+            "kind": "resume", "filename": "resume.txt",
+            "text": "8年科技企业财税与合规经验，熟悉研发费用归集、高新申报、财务核算、跨部门沟通协作。",
+        })
+        self.client.post("/api/career/documents", headers=headers, json={
+            "kind": "jd", "filename": "jd.txt",
+            "text": "招聘财税数字化产品经理：要求具备产品需求调研、方案设计、跨部门沟通协作、熟悉SQL和原型文档编写，有产品经理经验优先。",
+        })
+        start_calls = {"n": 0}
+
+        def _wrong_role_then_right(**kwargs):
+            system = kwargs["messages"][0]["content"]
+            start_calls["n"] += 1
+            self.assertIn("content marketing manager", system)
+            self.assertIn("candidate background only", system)
+            if start_calls["n"] == 1:
+                return _reply_raw(
+                    '{"question":"The role is a tax and finance digital product manager. '
+                    'Tell me about a product requirement you gathered."}'
+                )
+            self.assertIn("Keep the interview on the requested role", system)
+            return _reply_raw(
+                '{"question":"Tell me about a content marketing campaign you planned for a technical audience."}'
+            )
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_wrong_role_then_right):
+            started = self.client.post("/api/career/interview", headers=headers, json={
+                "action": "start",
+                "role": "content marketing manager",
+                "locale": "en",
+            }).json()
+        self.assertEqual(start_calls["n"], 2)
+        self.assertEqual(started["advice_source"], "model")
+        self.assertIn("content marketing", started["question"].lower())
+        self.assertNotIn("product manager", started["question"].lower())
+
+        blocked = {"n": 0}
+
+        def _always_wrong_role(**kwargs):
+            blocked["n"] += 1
+            return _reply_raw(
+                '{"question":"The role is a tax and finance digital product manager. '
+                'Tell me about a product requirement you gathered."}'
+            )
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_always_wrong_role):
+            refused = self.client.post("/api/career/interview", headers=headers, json={
+                "action": "start",
+                "role": "content marketing manager",
+                "locale": "en",
+            }).json()
+        self.assertEqual(blocked["n"], 2)
+        self.assertEqual(refused["advice_source"], "unavailable")
+        self.assertEqual(refused["question"], "")
+
+        def _punctuated_review(**kwargs):
+            return _reply_raw(json.dumps({
+                "present": ["strategy.", "a campaign."],
+                "missing": ["result."],
+                "relevance": "related",
+                "next_step": "Answer again and add the result.",
+            }))
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_punctuated_review):
+            reviewed = self.client.post("/api/career/interview", headers=headers, json={
+                "action": "answer",
+                "question": "Tell me about a content marketing campaign you planned.",
+                "answer": "I planned a campaign.",
+                "locale": "en",
+            }).json()
+        self.assertEqual(reviewed["advice_source"], "model")
+        self.assertNotIn(".,", reviewed["clear"])
+        self.assertIn("strategy, a campaign", reviewed["clear"])
+        self.assertNotIn("、", reviewed["clear"])
+
+        def _model_clear_with_doubled_punct(**kwargs):
+            return _reply_raw(json.dumps({
+                "clear": "You named strategy., You do not describe the result.",
+                "present": ["strategy"],
+                "missing": ["result"],
+                "relevance": "related",
+                "next_step": "Answer again and add the result.",
+            }))
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_model_clear_with_doubled_punct):
+            cleaned = self.client.post("/api/career/interview", headers=headers, json={
+                "action": "answer",
+                "question": "Tell me about a content marketing campaign you planned.",
+                "answer": "I planned a campaign.",
+                "locale": "en",
+            }).json()
+        self.assertEqual(cleaned["advice_source"], "model")
+        self.assertNotIn(".,", cleaned["clear"])
+        self.assertIn("strategy, You do not describe", cleaned["clear"])
+
     def test_dashscope_base_stays_beijing_until_configured(self):
         previous = os.environ.pop("DASHSCOPE_HTTP_BASE", None)
         try:

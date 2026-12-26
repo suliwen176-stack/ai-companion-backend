@@ -11,6 +11,9 @@ from career_coach import (
     compare_materials,
     documents_relevant_to_question,
     extract_document_text,
+    interview_question_leaves_requested_role,
+    join_interview_list,
+    tidy_english_review_text,
     interview_feedback,
     lookback_analysis,
     address_as_user,
@@ -234,6 +237,54 @@ class CareerCoachTests(unittest.TestCase):
         self.assertNotIn("jd.txt", skill_blob)
         self.assertNotIn("开发新客户", skill_blob)
         self.assertIsNone(skill_known["comparison"])
+        finance_docs = [
+            {"kind": "resume", "filename": "resume.txt",
+             "text": "8年科技企业财税与合规经验，熟悉研发费用归集、高新申报、财务核算、跨部门沟通协作。"},
+            {"kind": "jd", "filename": "jd.txt",
+             "text": "招聘财税数字化产品经理：要求具备产品需求调研、方案设计、跨部门沟通协作、熟悉SQL和原型文档编写，有产品经理经验优先。"},
+        ]
+        self.assertTrue(documents_relevant_to_question(
+            "我想从财务转产品经理，差距在哪", "transition", finance_docs))
+        self.assertFalse(documents_relevant_to_question(
+            "我想从财务转产品经理，差距在哪", "transition", sales_docs))
+        self.assertFalse(documents_relevant_to_question(
+            "我想转产品经理，但没有用户研究经验，怎么补", "skill_gap", sales_docs))
+        self.assertFalse(documents_relevant_to_question(
+            "拿到两个offer怎么选", "direction", finance_docs))
+        self.assertFalse(documents_relevant_to_question(
+            "公司让我签竞业协议，我该签吗", "workplace", finance_docs))
+        gap_prompt = coaching_prompt(
+            {"problem_type": "transition", "known": [], "missing": [], "comparison": None,
+             "search": "unavailable", "salary_data": "unavailable", "options": [], "next_step": ""},
+            "我想从财务转产品经理，差距在哪",
+            "zh-CN",
+            finance_docs,
+        )
+        self.assertIn("财务核算", gap_prompt)
+        self.assertIn("财税数字化产品经理", gap_prompt)
+        gap_known = build_career_result(
+            "我想从财务转产品经理，差距在哪",
+            documents=finance_docs,
+            locale="zh-CN",
+        )
+        gap_blob = " ".join(gap_known["known"])
+        self.assertIn("财务核算", gap_blob)
+        self.assertIn("产品经理", gap_blob)
+        self.assertEqual(join_interview_list(["strategy.", "a campaign."], True), "strategy, a campaign")
+        self.assertEqual(
+            tidy_english_review_text("strategy., You do not describe"),
+            "strategy, You do not describe",
+        )
+        self.assertTrue(interview_question_leaves_requested_role(
+            "The role is a tax and finance digital product manager. Tell me about a requirement.",
+            "content marketing manager",
+            finance_docs,
+        ))
+        self.assertFalse(interview_question_leaves_requested_role(
+            "Tell me about a content marketing campaign you planned.",
+            "content marketing manager",
+            finance_docs,
+        ))
         overtime_prompt = coaching_prompt(
             {"problem_type": "workplace", "known": [], "missing": [], "comparison": None,
              "search": "unavailable", "salary_data": "unavailable", "options": [], "next_step": ""},

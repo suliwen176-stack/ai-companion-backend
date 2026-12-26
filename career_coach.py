@@ -847,7 +847,7 @@ def build_career_result(question: str, profile=None, goals=None, checkins=None,
     if (resume or "").strip() and (jd or "").strip():
         comparison = compare_materials(resume, jd, locale)
     relevant_goals, relevant_checkins = _relevant_records(kind, question, profile, goals, checkins)
-    use_documents = documents_relevant_to_question(question, kind)
+    use_documents = documents_relevant_to_question(question, kind, documents)
     known = _known_lines(profile, goals, checkins, memories, documents, english)
     if use_documents:
         for doc in documents or []:
@@ -869,7 +869,7 @@ def build_career_result(question: str, profile=None, goals=None, checkins=None,
     )
     # 职业台在模型不可用时只返回用户自己的记录，不把固定选项当成辅导。
     fact_lines = list(known)
-    if documents_relevant_to_question(question, kind):
+    if documents_relevant_to_question(question, kind, documents):
         for doc in documents or []:
             text = (doc.get("text") or "").strip()
             if not text:
@@ -1120,13 +1120,13 @@ def interview_feedback(answer: str, locale: str = "zh-CN", question: str = "", r
         clear = "There is no answer to check." if english else "没有可以核对的回答。"
     elif parts["situation"] and parts["action"] and parts["result"]:
         clear = (
-            "The answer shows " + ", ".join(present) + "."
+            "The answer shows " + join_interview_list(present, True) + "."
             if english else
-            "这段回答里能看到" + "、".join(present) + "。"
+            "这段回答里能看到" + join_interview_list(present, False) + "。"
         )
     else:
         clear = (
-            "The answer shows " + (", ".join(present) if present else "none of the checkable parts") + "."
+            "The answer shows " + (join_interview_list(present, True) if present else "none of the checkable parts") + "."
             if english else
             "这段回答里能看到" + ("、".join(present) if present else "的可核对部分还不够") + "。"
         )
@@ -1169,8 +1169,55 @@ def interview_feedback(answer: str, locale: str = "zh-CN", question: str = "", r
     }
 
 
-def documents_relevant_to_question(question: str, problem_type: str = "") -> bool:
-    """只有问题在问简历、职位描述、匹配对照或下一份工作时，才使用已上传文件。"""
+def _clean_role_name(value: str) -> str:
+    text = (value or "").strip()
+    text = re.sub(r"[，,。？?！!：:].*$", "", text).strip()
+    text = re.sub(r"(的)?(岗位|工作|职位|差距|差在哪)$", "", text).strip()
+    return text
+
+
+def named_roles_in_question(question: str) -> list:
+    """从问题里取出点名的原岗位和目标岗位。"""
+    text = question or ""
+    roles = []
+    pair = re.search(
+        r"从\s*(.{1,12}?)\s*转(?:到|做|岗|成|去)?\s*(.{2,16}?)(?:[，,。？?！!\s]|差距|差在|$)",
+        text,
+    )
+    if pair:
+        roles.extend([_clean_role_name(pair.group(1)), _clean_role_name(pair.group(2))])
+    else:
+        single = re.search(r"转(?:到|做|岗|成|去)?\s*([^\s，,。？?]{2,16})", text)
+        if single:
+            roles.append(_clean_role_name(single.group(1)))
+    english_pair = re.search(
+        r"from\s+([A-Za-z][A-Za-z0-9 /-]{1,40}?)\s+to\s+([A-Za-z][A-Za-z0-9 /-]{1,40})",
+        text,
+        re.I,
+    )
+    if english_pair:
+        roles.extend([_clean_role_name(english_pair.group(1)), _clean_role_name(english_pair.group(2))])
+    cleaned = []
+    for role in roles:
+        if role and role not in cleaned and role not in {"哪", "哪里", "什么"}:
+            cleaned.append(role)
+    return cleaned
+
+
+def documents_cover_named_roles(question: str, documents=None) -> bool:
+    """问题点名的岗位都出现在已保存简历或职位描述里时，这些材料才算对得上。"""
+    roles = named_roles_in_question(question)
+    if not roles:
+        return False
+    blob = "\n".join((doc.get("text") or "") for doc in (documents or []))
+    if not blob.strip():
+        return False
+    lowered = blob.lower()
+    return all(role.lower() in lowered for role in roles)
+
+
+def documents_relevant_to_question(question: str, problem_type: str = "", documents=None) -> bool:
+    """问题在问材料、对照、下一份，或点名岗位且已保存材料对得上时，才使用已上传文件。"""
     text = question or ""
     # offer 比较即使被分成 direction，也不使用已保存的职位描述
     if re.search(r"offer|录用通知", text, re.I):
@@ -1181,20 +1228,93 @@ def documents_relevant_to_question(question: str, problem_type: str = "") -> boo
         return False
     if re.search(r"加班|竞业", text, re.I):
         return False
-    # 泛泛的转型、技能或方向问题不挂已保存材料；要问到材料、对照或下一份才用
-    return bool(re.search(
+    if re.search(
         r"简历|履历|职位描述|岗位描述|岗位要求|职位要求|匹配|对照|"
         r"下一份|next job|\bjd\b|resume|job description|\bcv\b|"
         r"\bmatch(?:ing|ed)?\b|\bcompare\b",
         text,
         re.I,
-    ))
+    ):
+        return True
+    # 差距问题若点名了岗位，且已保存材料就是这些岗位，可以使用；对不上就不用
+    return documents_cover_named_roles(text, documents)
+
+
+def join_interview_list(items, english: bool) -> str:
+    """连接面试反馈列表。先去掉条目末尾标点，避免出现 strategy., You。"""
+    cleaned = []
+    for item in items or []:
+        text = str(item).strip()
+        if english:
+            text = re.sub(r"[.,;:]+$", "", text).strip()
+        else:
+            text = re.sub(r"[。．.，,、；;：:]+$", "", text).strip()
+        if text:
+            cleaned.append(text)
+    return (", " if english else "、").join(cleaned)
+
+
+def tidy_english_review_text(text: str) -> str:
+    """英文审阅里若出现句号后再跟逗号，收成正常列表标点。"""
+    value = text or ""
+    value = re.sub(r"\.\s*,", ",", value)
+    value = re.sub(r",\s*\.", ".", value)
+    value = re.sub(r",\s*,+", ", ", value)
+    return value
+
+
+_JD_TITLE_EN = {
+    "产品经理": "product manager",
+    "大客户经理": "key account manager",
+    "客户经理": "account manager",
+}
+
+
+def jd_role_titles(jd_text: str) -> list:
+    """从职位描述里取出岗位名称，供面试出题核对是否跑题。"""
+    text = jd_text or ""
+    titles = []
+    for match in re.finditer(r"招聘\s*([^\s：:，,]{2,24})", text):
+        titles.append(match.group(1))
+    for match in re.finditer(r"([\u4e00-\u9fff]{2,16}(?:经理|工程师|专员|总监|顾问))", text):
+        titles.append(match.group(1))
+    extra = []
+    for title in titles:
+        mapped = _JD_TITLE_EN.get(title)
+        if mapped:
+            extra.append(mapped)
+        if title.endswith("产品经理") and "product manager" not in extra:
+            extra.append("product manager")
+    cleaned = []
+    for title in titles + extra:
+        item = (title or "").strip()
+        if item and item not in cleaned:
+            cleaned.append(item)
+    return cleaned
+
+
+def interview_question_leaves_requested_role(question: str, role: str, documents=None) -> bool:
+    """题目把面试岗位换成已保存职位描述里的另一个岗位时，视为跑题。"""
+    asked = (role or "").strip()
+    text = question or ""
+    if not asked or not text:
+        return False
+    jd = next((doc.get("text") or "" for doc in (documents or []) if doc.get("kind") == "jd"), "")
+    asked_l = asked.lower()
+    text_l = text.lower()
+    if asked_l in text_l:
+        return False
+    for title in jd_role_titles(jd):
+        title_l = title.lower()
+        if title_l and title_l not in asked_l and title_l in text_l:
+            return True
+    return False
 
 
 def coaching_prompt(result: dict, question: str, locale: str = "zh-CN", documents=None) -> str:
     """给 deepseek-chat 的职业台提示。只能根据给定证据写。"""
     english = _english(locale)
-    use_documents = documents_relevant_to_question(question, result.get("problem_type") or "")
+    use_documents = documents_relevant_to_question(question, result.get("problem_type") or "", documents)
     known = list(result.get("known") or [])
     if not use_documents:
         # 无关问题不把已上传文件名或原文带进辅导证据

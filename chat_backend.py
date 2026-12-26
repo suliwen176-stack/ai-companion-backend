@@ -41,9 +41,12 @@ from career_coach import (
     extract_document_text,
     interview_feedback,
     interview_question,
+    interview_question_leaves_requested_role,
     is_career_question,
+    join_interview_list,
     lookback_analysis,
     parse_interview_question,
+    tidy_english_review_text,
 )
 from companion_career import (
     ai_disclosure_for_locale,
@@ -3160,7 +3163,7 @@ def _career_desk_result(client_id: str, question: str, locale: str) -> dict:
         if not kind:
             return fallback
         result["problem_type"] = kind
-        use_documents = documents_relevant_to_question(question, kind)
+        use_documents = documents_relevant_to_question(question, kind, documents)
         coach_documents = documents if use_documents else []
         if not use_documents:
             result["known"] = [
@@ -3345,10 +3348,17 @@ def career_interview(req: CareerInterviewIn, request: Request):
     role = (req.role or "").strip()
     documents = _career_documents(user.client_id)
     evidence = json.dumps({
-        "role": role,
+        "interview_role": role,
         "question": req.question,
         "answer": req.answer,
-        "documents": [{"kind": doc.get("kind"), "text": (doc.get("text") or "")[:2000]} for doc in documents],
+        "candidate_background": [
+            {"kind": doc.get("kind"), "text": (doc.get("text") or "")[:2000]} for doc in documents
+        ],
+        "background_note": (
+            "Saved documents are candidate background only. They are not the interview role."
+            if locale == "en" else
+            "已保存材料只作为候选人背景，不是这次面试的岗位。"
+        ),
     }, ensure_ascii=False)
     unavailable = {
         "status": "success",
@@ -3401,11 +3411,9 @@ def career_interview(req: CareerInterviewIn, request: Request):
                 return None
             bits = []
             if data["present"]:
-                joiner = ", " if english else "、"
-                bits.append(("Present: " if english else "已有：") + joiner.join(data["present"]))
+                bits.append(("Present: " if english else "已有：") + join_interview_list(data["present"], english))
             if data["missing"]:
-                joiner = ", " if english else "、"
-                bits.append(("Missing: " if english else "还缺：") + joiner.join(data["missing"]))
+                bits.append(("Missing: " if english else "还缺：") + join_interview_list(data["missing"], english))
             if next_step.strip():
                 bits.append(next_step.strip())
             clear = " ".join(bits)
@@ -3413,6 +3421,11 @@ def career_interview(req: CareerInterviewIn, request: Request):
         data["present"] = address_as_user(data["present"], locale)
         data["missing"] = address_as_user(data["missing"], locale)
         data["next_step"] = address_as_user(next_step, locale)
+        if english:
+            data["clear"] = tidy_english_review_text(data["clear"])
+            data["present"] = [tidy_english_review_text(item) for item in data["present"]]
+            data["missing"] = [tidy_english_review_text(item) for item in data["missing"]]
+            data["next_step"] = tidy_english_review_text(data["next_step"])
         data["status"] = "success"
         data["locale"] = locale
         data["advice_source"] = "model"
@@ -3439,7 +3452,8 @@ def career_interview(req: CareerInterviewIn, request: Request):
                 "present and missing must be lists of strings. "
                 "relevance must be related, unclear, or unchecked. "
                 "Do not predict the interview result. Do not invent employers or salaries. "
-                "Address the reader as you. Do not write the candidate or the user. Use English punctuation in lists. "
+                "Address the reader as you. Do not write the candidate or the user. "
+                "Join English list items with commas only. Do not put a period before a comma. "
                 "Write the review in English.\n"
                 if english else
                 "只用下面的证据审阅这段面试练习回答。返回 JSON，包含 clear、present、missing、relevance、next_step。"
@@ -3471,20 +3485,33 @@ def career_interview(req: CareerInterviewIn, request: Request):
         prompt = (
             "Write one interview practice question for this role, grounded in the uploaded documents. "
             "Return only JSON {\"question\": \"...\"}. Do not write a sample answer, and do not repeat the documents. "
-            "Do not invent employers. Write the question in English.\n"
+            "Do not invent employers. Write the question in English. "
+            "The interview role is exactly the interview_role in the evidence. "
+            "Saved documents are candidate background only. Do not replace the requested role with a job title from a saved resume or job description.\n"
             if english else
             "根据这个岗位和已上传材料，写一道面试练习题。只返回 JSON {\"question\": \"...\"}。"
+            "面试岗位必须是证据里的 interview_role。已保存材料只作为候选人背景，不要把岗位换成简历或职位描述里的另一个岗位。"
             "不要写示范回答，不要重复材料，不要编造公司。\n"
         )
         question = _question_once(prompt + evidence)
         if not question:
             return unavailable
-        if english and _has_chinese(question):
-            # 英文出题若写成中文，再明确要求用英文写一次
-            question = _question_once(
-                "Write strictly in English. Do not use Chinese characters.\n" + prompt + evidence
+        needs_retry = (english and _has_chinese(question)) or interview_question_leaves_requested_role(
+            question, role, documents)
+        if needs_retry:
+            # 英文出题若写成中文，或把岗位换成已保存职位描述里的岗位，再明确要求重写一次
+            retry_lead = ""
+            if english:
+                retry_lead += "Write strictly in English. Do not use Chinese characters.\n"
+            retry_lead += (
+                "Keep the interview on the requested role. Do not switch to a role named in the saved documents.\n"
             )
-            if not question or _has_chinese(question):
+            question = _question_once(retry_lead + prompt + evidence)
+            if not question:
+                return unavailable
+            if english and _has_chinese(question):
+                return unavailable
+            if interview_question_leaves_requested_role(question, role, documents):
                 return unavailable
         return {
             "status": "success",
