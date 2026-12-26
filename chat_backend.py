@@ -50,6 +50,12 @@ from career_coach import (
     should_compare_saved_documents,
     steer_open_next_job_result,
     uploaded_document_label,
+    known_already_names_document,
+    comparison_labels_have_chinese,
+    drop_chinese_comparison_labels,
+    avoid_repeated_clarifying_question,
+    resume_rewrite_prompt,
+    apply_resume_rewrite,
     format_interview_clear,
     interview_feedback,
     interview_question,
@@ -3156,15 +3162,70 @@ def _career_for_turn(client_id: str, question: str, locale: str) -> dict:
     )
 
 
-def _career_desk_result(client_id: str, question: str, locale: str) -> dict:
+_LAST_CAREER_CLARIFY = {}
+
+
+def _remember_clarifying(client_id: str, question: str, clarifying: str) -> None:
+    _LAST_CAREER_CLARIFY[client_id] = {
+        "question": question or "",
+        "clarifying": clarifying or "",
+    }
+
+
+def _resume_rewrite_for_result(result: dict, resume: str, locale: str) -> list:
+    """简历问题才改写。没有已保存简历时不编造。"""
+    if (result or {}).get("problem_type") != "resume" or not (resume or "").strip():
+        return []
+    english = (locale or "").lower().startswith("en")
+    try:
+        response = client_chat.chat.completions.create(
+            model="deepseek-chat",
+            messages=[{"role": "system", "content": resume_rewrite_prompt(resume, locale)}],
+            temperature=0.2,
+            max_tokens=700,
+        )
+        rewritten = apply_resume_rewrite(
+            (response.choices[0].message.content or "").strip(), resume, locale)
+        if english and not rewritten:
+            retried = client_chat.chat.completions.create(
+                model="deepseek-chat",
+                messages=[{"role": "system", "content": (
+                    "Write every bullet strictly in English. Do not invent results or numbers.\n"
+                    + resume_rewrite_prompt(resume, locale)
+                )}],
+                temperature=0.2,
+                max_tokens=700,
+            )
+            rewritten = apply_resume_rewrite(
+                (retried.choices[0].message.content or "").strip(), resume, locale)
+        return rewritten
+    except Exception as exc:
+        print(f"[career] 简历改写不可用: {type(exc).__name__}", flush=True)
+        return []
+
+
+def _career_desk_result(client_id: str, question: str, locale: str,
+                        clarifying_answer: str = "", previous_clarifying_question: str = "") -> dict:
     """职业台让 deepseek-chat 分类、对比和写辅导。模型失败或校验不通过时只返回记录事实。"""
     fallback = _career_for_turn(client_id, question, locale)
     profile, goals = _load_goal_dicts(client_id)
     documents = _career_documents(client_id)
     resume = next((doc.get("text") or "" for doc in documents if doc.get("kind") == "resume"), "")
     jd = next((doc.get("text") or "" for doc in documents if doc.get("kind") == "jd"), "")
+    answered = bool((clarifying_answer or "").strip())
+    previous_clarify = (previous_clarifying_question or "").strip()
+    stored = _LAST_CAREER_CLARIFY.get(client_id) or {}
+    if not previous_clarify:
+        previous_clarify = (stored.get("clarifying") or "").strip()
+    if not answered and previous_clarify and previous_clarify in (question or ""):
+        answered = True
+    if not answered and (previous_clarifying_question or "").strip() and (clarifying_answer or question or "").strip():
+        # 请求写明了上一句追问，并且这次带来了回答
+        answered = bool((clarifying_answer or "").strip() or (question or "").strip() != previous_clarify)
     evidence = json.dumps({
         "question": question,
+        "clarifying_answer": clarifying_answer or "",
+        "previous_clarifying_question": previous_clarify,
         "profile": profile,
         "goals": goals,
         "checkins": _career_checkins(client_id),
@@ -3182,6 +3243,7 @@ def _career_desk_result(client_id: str, question: str, locale: str) -> dict:
         kind = apply_model_classification(
             question, (classified.choices[0].message.content or "").strip())
         if not kind:
+            fallback["resume_rewrite"] = []
             return fallback
         result["problem_type"] = kind
         # 只有这次真的搜到结果，才把搜索标成可用
@@ -3255,6 +3317,23 @@ def _career_desk_result(client_id: str, question: str, locale: str) -> dict:
                     {"external_taxonomy": fallback.get("taxonomy_source") and "cited", "note": ""},
                     (compared.choices[0].message.content or "").strip(),
                     resume, jd)
+                if (locale or "").lower().startswith("en") and comparison_labels_have_chinese(comparison):
+                    retried = client_chat.chat.completions.create(
+                        model="deepseek-chat",
+                        messages=[{"role": "system", "content": (
+                            "Write every item label strictly in English. Do not use Chinese in item labels. "
+                            "Keep resume_quote and jd_quote verbatim from the source documents.\n"
+                            + comparison_prompt(resume, jd, locale)
+                        )}],
+                        temperature=0,
+                        max_tokens=500,
+                    )
+                    comparison = apply_model_comparison(
+                        {"external_taxonomy": fallback.get("taxonomy_source") and "cited", "note": ""},
+                        (retried.choices[0].message.content or "").strip(),
+                        resume, jd)
+                    if comparison_labels_have_chinese(comparison):
+                        comparison = drop_chinese_comparison_labels(comparison)
             except Exception as exc:
                 # 对比失败时继续写辅导，不把整次职业台退回不可用
                 print(f"[career] 材料对比不可用: {type(exc).__name__}", flush=True)
@@ -3299,7 +3378,13 @@ def _career_desk_result(client_id: str, question: str, locale: str) -> dict:
             kept["search_sources"] = result.get("search_sources") or []
             kept["salary_data"] = result.get("salary_data")
             kept["salary_figures"] = result.get("salary_figures") or []
+            kept = avoid_repeated_clarifying_question(kept, previous_clarify, answered)
+            kept["resume_rewrite"] = _resume_rewrite_for_result(kept, resume, locale)
+            _remember_clarifying(client_id, question, kept.get("clarifying_question") or "")
             return kept
+        coached = avoid_repeated_clarifying_question(coached, previous_clarify, answered)
+        coached["resume_rewrite"] = _resume_rewrite_for_result(coached, resume, locale)
+        _remember_clarifying(client_id, question, coached.get("clarifying_question") or "")
         return coached
     except Exception as exc:
         print(f"[career] 模型分析不可用: {type(exc).__name__}", flush=True)
@@ -3312,7 +3397,9 @@ def _career_desk_result(client_id: str, question: str, locale: str) -> dict:
             kept["search_sources"] = result.get("search_sources") or []
             kept["salary_data"] = result.get("salary_data") or "unavailable"
             kept["salary_figures"] = result.get("salary_figures") or []
+            kept["resume_rewrite"] = []
             return kept
+        fallback["resume_rewrite"] = fallback.get("resume_rewrite") or []
         return fallback
 
 
@@ -3335,6 +3422,8 @@ class CareerIntakeIn(BaseModel):
 class CareerAnalyzeIn(BaseModel):
     question: str = ""
     locale: Optional[str] = None
+    clarifying_answer: Optional[str] = None
+    previous_clarifying_question: Optional[str] = None
 
 
 class CareerInterviewIn(BaseModel):
@@ -3450,7 +3539,11 @@ def career_intake(req: CareerIntakeIn, request: Request):
 def analyze_career(req: CareerAnalyzeIn, request: Request):
     user = require_user(request)
     locale = _viewer_locale(request, user, req.locale or "")
-    result = _career_desk_result(user.client_id, req.question, locale)
+    result = _career_desk_result(
+        user.client_id, req.question, locale,
+        clarifying_answer=req.clarifying_answer or "",
+        previous_clarifying_question=req.previous_clarifying_question or "",
+    )
     result["status"] = "success"
     result["locale"] = locale
     english = (locale or "").lower().startswith("en")
@@ -3460,7 +3553,7 @@ def analyze_career(req: CareerAnalyzeIn, request: Request):
         req.question, result.get("problem_type") or "", documents)
     for doc in used_documents:
         label = uploaded_document_label(doc.get("kind") or "other", english)
-        if label not in result["known"]:
+        if not known_already_names_document(result.get("known") or [], label):
             result["known"].append(label)
     result = steer_open_next_job_result(result, req.question, locale)
     result["known"] = readable_known_lines(result.get("known") or [], locale)
@@ -3479,6 +3572,7 @@ def analyze_career(req: CareerAnalyzeIn, request: Request):
         result["advice_note"] = user_advice_note(english, result.get("comparison"))
     # 摘要只给模型看，不回给页面
     result.pop("search_snippets", None)
+    result["resume_rewrite"] = result.get("resume_rewrite") or []
     return result
 
 

@@ -882,6 +882,7 @@ def build_career_result(question: str, profile=None, goals=None, checkins=None,
         "search_sources": [],
         "salary_data": "unavailable",
         "salary_figures": [],
+        "resume_rewrite": [],
         "taxonomy_source": taxonomy_citation(locale),
         "advice_source": "unavailable",
         "advice_note": (
@@ -1391,6 +1392,18 @@ def uploaded_document_label(kind: str, english: bool) -> str:
     return english_label if english else chinese_label
 
 
+def known_already_names_document(known, label: str) -> bool:
+    """已知事实里已有这则材料的名称或更长的同名句子时，不再追加光秃标签。"""
+    needle = (label or "").strip()
+    if not needle:
+        return False
+    for line in known or []:
+        text = str(line).strip()
+        if text == needle or text.startswith(needle):
+            return True
+    return False
+
+
 def readable_known_lines(lines, locale: str = "zh-CN") -> list:
     """把已知事实里的上传文件名改成可读名称。"""
     english = _english(locale)
@@ -1479,9 +1492,13 @@ _NOT_PAY_AFTER = re.compile(r"^\s*(?:名|人|员工|下载|浏览|次)")
 _SALARY_FIGURE = re.compile(
     r"(?:(?:年薪|月薪|薪资|工资|薪酬|薪水)\s*(?:约|大约)?\s*|"
     r"(?:salary(?:\s+range)?|compensation|pay)\s*(?:is|of|around|about)?\s*)?"
+    r"(?:"
+    r"\$\s*\d{1,3}(?:,\d{3})+(?:\.\d+)?|\$\s*\d+(?:\.\d+)?"
+    r"|"
     r"\d+(?:\.\d+)?\s*(?:万|元|千|[kK])"
-    r"(?:\s*(?:到|至|to|-|–|—|~)\s*\d+(?:\.\d+)?\s*(?:万|元|千|[kK])?)?"
-    r"(?:\s*(?:USD|CNY|美元|人民币))?",
+    r")"
+    r"(?:\s*(?:到|至|to|-|–|—|~)\s*(?:\$\s*)?\d{1,3}(?:,\d{3})*(?:\.\d+)?\s*(?:万|元|千|[kK]|USD|美元)?)?"
+    r"(?:\s*(?:USD|CNY|美元|人民币|per year|a year|/year))?",
     re.I,
 )
 
@@ -1855,8 +1872,10 @@ def comparison_prompt(resume_text: str, jd_text: str, locale: str = "zh-CN") -> 
             '{"shared":[{"item":"...","resume_quote":"...","jd_quote":"..."}],'
             '"missing_from_resume":[{"item":"...","jd_quote":"..."}],'
             '"only_in_resume":[{"item":"...","resume_quote":"..."}]}\n'
-            "item may paraphrase the same skill or duty. resume_quote and jd_quote must be copied "
-            "verbatim from the matching document. Do not invent items or quotes. Do not use headings.\n"
+            "item may paraphrase the same skill or duty. Write every item label in English, "
+            "even when the resume or job description is Chinese. "
+            "resume_quote and jd_quote must be copied verbatim from the matching document. "
+            "Do not invent items or quotes. Do not use headings.\n"
             + payload
         )
     return (
@@ -1966,6 +1985,31 @@ def apply_model_comparison(base: dict, raw: str, resume_text: str, jd_text: str)
     updated["comparison_source"] = "model"
     updated["external_taxonomy"] = (base or {}).get("external_taxonomy", "unavailable")
     updated["note"] = (base or {}).get("note", "")
+    return updated
+
+
+def comparison_labels_have_chinese(comparison) -> bool:
+    """英文对照的条目标签里是否还留着中文。"""
+    if not comparison:
+        return False
+    labels = []
+    for key in ("shared", "missing_from_resume", "only_in_resume"):
+        labels.extend(str(item) for item in (comparison.get(key) or []))
+    return bool(re.search(r"[\u4e00-\u9fff]", " ".join(labels)))
+
+
+def drop_chinese_comparison_labels(comparison):
+    """英文对照若仍有中文标签，丢掉这些条目，引文要求不变。"""
+    if not comparison:
+        return comparison
+    updated = dict(comparison)
+    for key in ("shared", "missing_from_resume", "only_in_resume"):
+        updated[key] = [
+            item for item in (comparison.get(key) or [])
+            if not re.search(r"[\u4e00-\u9fff]", str(item))
+        ]
+    if not (updated.get("shared") or updated.get("missing_from_resume") or updated.get("only_in_resume")):
+        return None
     return updated
 
 
@@ -2224,3 +2268,109 @@ def apply_model_coaching(result: dict, raw: str, evidence: str, locale: str = "z
     updated["advice_note"] = user_advice_note(english, updated.get("comparison"))
     updated["search_note"] = user_search_note(updated.get("search") == "available", english)
     return updated
+
+
+def _norm_question(text: str) -> str:
+    return re.sub(r"\s+", "", (text or "").strip())
+
+
+def avoid_repeated_clarifying_question(result: dict, previous_question: str, answered: bool) -> dict:
+    """用户已经回答过的追问不再原样返回。"""
+    updated = dict(result or {})
+    current = str(updated.get("clarifying_question") or "").strip()
+    previous = (previous_question or "").strip()
+    if not answered or not current or not previous:
+        return updated
+    if _norm_question(current) != _norm_question(previous):
+        return updated
+    replacement = ""
+    for item in updated.get("missing") or []:
+        text = str(item).strip()
+        if text and _norm_question(text) != _norm_question(previous):
+            replacement = text
+            break
+    updated["clarifying_question"] = replacement
+    return updated
+
+
+def resume_rewrite_prompt(resume_text: str, locale: str = "zh-CN") -> str:
+    """只根据已上传简历改写条目。"""
+    english = _english(locale)
+    payload = json.dumps({"resume": resume_text}, ensure_ascii=False)
+    if english:
+        return (
+            "Rewrite resume bullets using only the uploaded resume. Return JSON "
+            '{"bullets":[{"bullet":"...","source_phrase":"...","situation":"","task":"","action":"","result":"","missing":[]}]} . '
+            "Each source_phrase must be copied verbatim from the resume. "
+            "Use situation, task, action, and result only when that part is in the resume. "
+            "If a result or number is not in the resume, leave it empty and put that part in missing. "
+            "Do not invent employers, numbers, or results. Write bullet text in English. "
+            "source_phrase may stay in the resume language.\n"
+            + payload
+        )
+    return (
+        "只根据已上传简历改写条目。返回 JSON "
+        '{"bullets":[{"bullet":"...","source_phrase":"...","situation":"","task":"","action":"","result":"","missing":[]}]} 。'
+        "每条 source_phrase 必须从简历原文摘录。"
+        "situation、task、action、result 只有简历里写了才填写。"
+        "结果或数字如果原文没有，就留空，并把这一部分写进 missing。不要编造公司、数字或结果。\n"
+        + payload
+    )
+
+
+def apply_resume_rewrite(raw: str, resume_text: str, locale: str = "zh-CN") -> list:
+    """核对改写条目。原文没有的数字或结果丢掉，不编造。"""
+    resume = resume_text or ""
+    if not resume.strip():
+        return []
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", (raw or "").strip()).strip()
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return []
+    rows = data.get("bullets") if isinstance(data, dict) else data
+    if not isinstance(rows, list):
+        return []
+    english = _english(locale)
+    kept = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        bullet = str(row.get("bullet") or "").strip()
+        source = str(row.get("source_phrase") or "").strip()
+        if not bullet or not _quote_supported(source, resume):
+            continue
+        if english and re.search(r"[\u4e00-\u9fff]", bullet):
+            continue
+        if not english and not re.search(r"[\u4e00-\u9fff]", bullet):
+            continue
+        invented = False
+        for number in re.findall(r"\d+(?:\.\d+)?", bullet):
+            if number not in resume:
+                invented = True
+                break
+        if invented:
+            continue
+        missing = [str(item) for item in (row.get("missing") or []) if str(item).strip()]
+        parts = {}
+        for key in ("situation", "task", "action", "result"):
+            value = str(row.get(key) or "").strip()
+            if value and value not in resume and not _quote_supported(value, resume):
+                if key not in missing:
+                    missing.append(key)
+                value = ""
+            parts[key] = value
+        if parts["result"] and parts["result"] not in resume and not _quote_supported(parts["result"], resume):
+            parts["result"] = ""
+            if "result" not in missing:
+                missing.append("result")
+        kept.append({
+            "bullet": bullet,
+            "source_phrase": source,
+            "situation": parts["situation"],
+            "task": parts["task"],
+            "action": parts["action"],
+            "result": parts["result"],
+            "missing": missing,
+        })
+    return kept[:8]

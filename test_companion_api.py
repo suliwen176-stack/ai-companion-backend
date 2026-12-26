@@ -2813,6 +2813,235 @@ class CompanionApiTests(unittest.TestCase):
         self.assertEqual(drift["n"], 2)
         self.assertTrue(english["clear"])
 
+    def test_analyze_known_labels_clarifying_comparison_and_resume_rewrite(self):
+        registered = self._register(locale="zh-CN")
+        headers = self._auth(registered.json()["token"])
+        self.client.post("/api/career/documents", headers=headers, json={
+            "kind": "resume", "filename": "resume.txt",
+            "text": "5年财务经历，负责核对月度预算和数据分析经验。",
+        })
+        self.client.post("/api/career/documents", headers=headers, json={
+            "kind": "jd", "filename": "jd.txt",
+            "text": "产品经理要求数据分析经验和跨部门沟通。",
+        })
+
+        def _resume(**kwargs):
+            system = kwargs["messages"][0]["content"]
+            if "给这个职业问题分类" in system or "Classify" in system:
+                return _reply_raw('{"problem_type":"resume"}')
+            if "比较简历和职位描述" in system or "Compare the resume" in system:
+                return _reply_raw(json.dumps({
+                    "shared": [{
+                        "item": "数据分析经验",
+                        "resume_quote": "数据分析经验",
+                        "jd_quote": "数据分析经验",
+                    }],
+                    "missing_from_resume": [{
+                        "item": "跨部门沟通",
+                        "jd_quote": "跨部门沟通",
+                    }],
+                    "only_in_resume": [{
+                        "item": "财务工作经历",
+                        "resume_quote": "5年财务经历",
+                    }],
+                }, ensure_ascii=False))
+            if "改写条目" in system or "Rewrite resume bullets" in system:
+                return _reply_raw(json.dumps({"bullets": [{
+                    "bullet": "核对月度预算",
+                    "source_phrase": "核对月度预算",
+                    "action": "核对月度预算",
+                    "result": "",
+                    "missing": ["result"],
+                }]}, ensure_ascii=False))
+            payload = {
+                "problem_type": "resume",
+                "known": ["已上传的简历：5年财务经历，负责核对月度预算和数据分析经验。"],
+                "missing": ["还没写清目标岗位"],
+                "options": [{"option": "先补上目标岗位", "tradeoff": "现在还不能对照"}],
+                "next_step": "今晚写下目标岗位",
+                "clarifying_question": "你想申请的目标岗位是什么？",
+            }
+            return _reply_raw(json.dumps(payload, ensure_ascii=False))
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_resume):
+            first = self.client.post("/api/career/analyze", headers=headers, json={
+                "question": "请帮我看这份简历",
+            }).json()
+        self.assertEqual(first["advice_source"], "model")
+        self.assertIn("已上传的简历：5年财务经历，负责核对月度预算和数据分析经验。", first["known"])
+        self.assertNotIn("已上传的简历", first["known"])
+        self.assertIn("已上传的职位描述", first["known"])
+        self.assertEqual(first["clarifying_question"], "你想申请的目标岗位是什么？")
+        self.assertTrue(first["resume_rewrite"])
+        self.assertEqual(first["resume_rewrite"][0]["source_phrase"], "核对月度预算")
+        self.assertIn("result", first["resume_rewrite"][0]["missing"])
+
+        def _answered(**kwargs):
+            system = kwargs["messages"][0]["content"]
+            if "给这个职业问题分类" in system or "Classify" in system:
+                return _reply_raw('{"problem_type":"resume"}')
+            if "比较简历和职位描述" in system or "Compare the resume" in system:
+                return _reply_raw(json.dumps({
+                    "shared": [{
+                        "item": "数据分析经验",
+                        "resume_quote": "数据分析经验",
+                        "jd_quote": "数据分析经验",
+                    }],
+                    "missing_from_resume": [],
+                    "only_in_resume": [],
+                }, ensure_ascii=False))
+            if "改写条目" in system or "Rewrite resume bullets" in system:
+                return _reply_raw(json.dumps({"bullets": [{
+                    "bullet": "核对月度预算",
+                    "source_phrase": "核对月度预算",
+                    "missing": ["result"],
+                }]}, ensure_ascii=False))
+            payload = {
+                "problem_type": "resume",
+                "known": ["目标岗位是产品经理"],
+                "missing": ["还没对照职位描述改一条经历"],
+                "options": [{"option": "先改一条经历", "tradeoff": "还要核对原文"}],
+                "next_step": "今晚改一条经历",
+                "clarifying_question": "你想申请的目标岗位是什么？",
+            }
+            return _reply_raw(json.dumps(payload, ensure_ascii=False))
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_answered):
+            second = self.client.post("/api/career/analyze", headers=headers, json={
+                "question": "请帮我看这份简历",
+                "clarifying_answer": "产品经理",
+                "previous_clarifying_question": "你想申请的目标岗位是什么？",
+            }).json()
+        self.assertNotEqual(second.get("clarifying_question"), "你想申请的目标岗位是什么？")
+        self.assertTrue(second.get("clarifying_question") in ("", "还没对照职位描述改一条经历"))
+
+        english_user = self._register(locale="en")
+        english_headers = self._auth(english_user.json()["token"])
+        self.client.post("/api/career/documents", headers=english_headers, json={
+            "kind": "resume", "filename": "resume.txt",
+            "text": "5年财务经历，负责核对月度预算和数据分析经验。",
+        })
+        self.client.post("/api/career/documents", headers=english_headers, json={
+            "kind": "jd", "filename": "jd.txt",
+            "text": "产品经理要求数据分析经验和跨部门沟通。",
+        })
+        compare_calls = {"n": 0}
+
+        def _english_compare(**kwargs):
+            system = kwargs["messages"][0]["content"]
+            if "给这个职业问题分类" in system or "Classify" in system:
+                return _reply_raw('{"problem_type":"resume"}')
+            if "Compare the resume" in system or "比较简历和职位描述" in system:
+                compare_calls["n"] += 1
+                self.assertIn("Write every item label in English", system)
+                if compare_calls["n"] == 1:
+                    return _reply_raw(json.dumps({
+                        "shared": [{
+                            "item": "数据分析经验",
+                            "resume_quote": "数据分析经验",
+                            "jd_quote": "数据分析经验",
+                        }],
+                        "missing_from_resume": [],
+                        "only_in_resume": [{
+                            "item": "财务工作经历",
+                            "resume_quote": "5年财务经历",
+                        }],
+                    }, ensure_ascii=False))
+                self.assertIn("strictly in English", system)
+                return _reply_raw(json.dumps({
+                    "shared": [{
+                        "item": "data analysis experience",
+                        "resume_quote": "数据分析经验",
+                        "jd_quote": "数据分析经验",
+                    }],
+                    "missing_from_resume": [],
+                    "only_in_resume": [{
+                        "item": "finance work experience",
+                        "resume_quote": "5年财务经历",
+                    }],
+                }, ensure_ascii=False))
+            if "Rewrite resume bullets" in system:
+                return _reply_raw(json.dumps({"bullets": [{
+                    "bullet": "Checked the monthly budget.",
+                    "source_phrase": "核对月度预算",
+                    "missing": ["result"],
+                }]}))
+            payload = {
+                "problem_type": "resume",
+                "known": ["Uploaded resume: 5 years of finance experience"],
+                "missing": ["The target role is not written"],
+                "options": [{"option": "Write the target role", "tradeoff": "The resume cannot be matched yet"}],
+                "next_step": "Tonight write the target role",
+                "clarifying_question": "",
+            }
+            return _reply_raw(json.dumps(payload))
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_english_compare):
+            english = self.client.post("/api/career/analyze", headers=english_headers, json={
+                "question": "Please review this resume against the job description",
+                "locale": "en",
+            }).json()
+        self.assertEqual(compare_calls["n"], 2)
+        self.assertEqual(english["comparison"]["shared"], ["data analysis experience"])
+        self.assertEqual(english["comparison"]["only_in_resume"], ["finance work experience"])
+        self.assertNotIn("Uploaded resume", english["known"])
+        self.assertEqual(english["resume_rewrite"][0]["bullet"], "Checked the monthly budget.")
+        self.assertEqual(english["resume_rewrite"][0]["source_phrase"], "核对月度预算")
+
+        bare = self._register(locale="zh-CN")
+        bare_headers = self._auth(bare.json()["token"])
+        self.client.post("/api/career/documents", headers=bare_headers, json={
+            "kind": "resume", "filename": "resume.txt",
+            "text": "5年财务经历，负责核对月度预算。",
+        })
+
+        def _bare(**kwargs):
+            system = kwargs["messages"][0]["content"]
+            if "给这个职业问题分类" in system or "Classify" in system:
+                return _reply_raw('{"problem_type":"resume"}')
+            if "改写条目" in system:
+                return _reply_raw('{"bullets":[]}')
+            payload = {
+                "problem_type": "resume",
+                "known": ["还没写目标岗位"],
+                "missing": ["目标岗位还没写"],
+                "options": [{"option": "先写下目标岗位", "tradeoff": "现在还不能改简历"}],
+                "next_step": "今晚写下目标岗位",
+                "clarifying_question": "",
+            }
+            return _reply_raw(json.dumps(payload, ensure_ascii=False))
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_bare):
+            labeled = self.client.post("/api/career/analyze", headers=bare_headers, json={
+                "question": "请帮我看这份简历",
+            }).json()
+        self.assertIn("已上传的简历", labeled["known"])
+
+        empty = self._register(locale="zh-CN")
+        empty_headers = self._auth(empty.json()["token"])
+
+        def _no_resume(**kwargs):
+            system = kwargs["messages"][0]["content"]
+            if "给这个职业问题分类" in system or "Classify" in system:
+                return _reply_raw('{"problem_type":"resume"}')
+            if "改写条目" in system:
+                raise AssertionError("no saved resume should not invent a rewrite")
+            payload = {
+                "problem_type": "resume",
+                "known": ["还没上传简历"],
+                "missing": ["简历还没上传"],
+                "options": [{"option": "先上传简历", "tradeoff": "现在还不能改写"}],
+                "next_step": "今晚上传简历",
+                "clarifying_question": "",
+            }
+            return _reply_raw(json.dumps(payload, ensure_ascii=False))
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_no_resume):
+            missing_resume = self.client.post("/api/career/analyze", headers=empty_headers, json={
+                "question": "请帮我看这份简历",
+            }).json()
+        self.assertEqual(missing_resume.get("resume_rewrite"), [])
+
     def test_dashscope_base_stays_beijing_until_configured(self):
         previous = os.environ.pop("DASHSCOPE_HTTP_BASE", None)
         try:

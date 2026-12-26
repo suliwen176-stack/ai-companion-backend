@@ -403,6 +403,46 @@ class CareerCoachTests(unittest.TestCase):
         self.assertIn("80k to 120k USD", ranged[0]["figure"])
         self.assertNotEqual(ranged[0]["figure"], "80k")
         self.assertNotEqual(ranged[0]["figure"], "120k")
+        dollars = salary_figures_from_sources([{
+            "title": "Pay note",
+            "url": "https://example.com/usd",
+            "snippet": "The compensation is $90,000 per year",
+        }])
+        self.assertEqual(len(dollars), 1)
+        self.assertIn("$90,000", dollars[0]["figure"])
+        self.assertIn(dollars[0]["figure"], "The compensation is $90,000 per year")
+        self.assertEqual(salary_figures_from_sources([{
+            "title": "Headcount",
+            "url": "https://example.com/staff",
+            "snippet": "The company has $90,000 employees",
+        }]), [])
+        from career_coach import known_already_names_document, apply_resume_rewrite, comparison_labels_have_chinese
+        self.assertTrue(known_already_names_document(
+            ["已上传的简历：5年财务经历"], "已上传的简历"))
+        self.assertFalse(known_already_names_document(
+            ["已记录的方向：财务 → 产品经理。"], "已上传的简历"))
+        self.assertTrue(comparison_labels_have_chinese({
+            "shared": ["数据分析经验"],
+            "missing_from_resume": [],
+            "only_in_resume": ["财务工作经历"],
+        }))
+        rewritten = apply_resume_rewrite(
+            json.dumps({"bullets": [{
+                "bullet": "核对了月度预算",
+                "source_phrase": "核对月度预算",
+                "situation": "",
+                "task": "",
+                "action": "核对月度预算",
+                "result": "节省 20%",
+                "missing": [],
+            }]}, ensure_ascii=False),
+            "负责核对月度预算",
+            "zh-CN",
+        )
+        self.assertEqual(rewritten[0]["source_phrase"], "核对月度预算")
+        self.assertEqual(rewritten[0]["result"], "")
+        self.assertIn("result", rewritten[0]["missing"])
+        self.assertEqual(apply_resume_rewrite("{}", "", "zh-CN"), [])
         self.assertEqual(parse_search_web_output("搜索失败：Timeout"), [])
         self.assertEqual(
             [doc["kind"] for doc in interview_background_documents(finance_docs, "content marketing manager")],
