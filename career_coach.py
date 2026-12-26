@@ -851,22 +851,14 @@ def build_career_result(question: str, profile=None, goals=None, checkins=None,
     known = _known_lines(profile, goals, checkins, memories, documents, english)
     if use_documents:
         for doc in documents or []:
-            doc_kind = doc.get("kind") or "other"
-            name = doc.get("filename") or doc_kind
-            known.append(("Uploaded " if english else "已上传") + f"{doc_kind}: {name}")
+            known.append(uploaded_document_label(doc.get("kind") or "other", english))
     missing = [] if kind == "none" else _missing_lines(kind, profile, goals, documents, english)
     options = [] if kind == "none" else _options(
         kind, english, profile, relevant_goals, relevant_checkins,
         question=question, documents=documents, comparison=comparison)
     next_step = "" if kind == "none" else _specific_next_step(
         kind, options, profile, relevant_goals, relevant_checkins, english)
-    search_note = (
-        "Web search is available for this request."
-        if search_available else
-        ("Web search is unavailable. Do not claim that a search was done."
-         if english else
-         "联网搜索不可用。不要声称已经搜索过。")
-    )
+    search_note = user_search_note(search_available, english)
     # 职业台在模型不可用时只返回用户自己的记录，不把固定选项当成辅导。
     fact_lines = list(known)
     if documents_relevant_to_question(question, kind, documents):
@@ -929,6 +921,13 @@ def career_prompt_block(result: dict, locale: str = "zh-CN") -> str:
         lines.append(("Missing phrases: " if english else "材料里缺的短语：") + "、".join(comparison.get("missing_from_resume") or []))
         lines.append(comparison.get("note") or "")
     lines.append(result.get("search_note") or "")
+    # 给模型的搜索约束留在提示里，不写进页面展示的 search_note
+    if result.get("search") != "available":
+        lines.append(
+            "Web search is unavailable. Do not claim that a search was done."
+            if english else
+            "联网搜索不可用。不要声称已经搜索过。"
+        )
     lines.append(result.get("taxonomy_source") or "")
     lines.append(
         "Reply with what is known, what is missing, the options and tradeoffs, and one next step the user can track. Emotional support can be one sentence, then do the career work."
@@ -1240,6 +1239,55 @@ def documents_relevant_to_question(question: str, problem_type: str = "", docume
     return documents_cover_named_roles(text, documents)
 
 
+def uploaded_document_label(kind: str, english: bool) -> str:
+    """页面上的已上传材料用可读名称，不带文件名。"""
+    labels = {
+        "resume": ("Uploaded resume", "已上传的简历"),
+        "jd": ("Uploaded job description", "已上传的职位描述"),
+    }
+    english_label, chinese_label = labels.get(kind or "", ("Uploaded document", "已上传的材料"))
+    return english_label if english else chinese_label
+
+
+def readable_known_lines(lines, locale: str = "zh-CN") -> list:
+    """把已知事实里的上传文件名改成可读名称。"""
+    english = _english(locale)
+    cleaned = []
+    for line in lines or []:
+        text = str(line)
+        text = re.sub(r"已上传\s*jd\s*:\s*\S+", "已上传的职位描述", text, flags=re.I)
+        text = re.sub(r"已上传\s*resume\s*:\s*\S+", "已上传的简历", text, flags=re.I)
+        text = re.sub(r"Uploaded\s+jd\s*:\s*\S+", "Uploaded job description", text, flags=re.I)
+        text = re.sub(r"Uploaded\s+resume\s*:\s*\S+", "Uploaded resume", text, flags=re.I)
+        text = re.sub(r"\b(?:pm_jd|finance_resume|resume|jd)\.txt\b", "", text, flags=re.I)
+        text = re.sub(r"\s{2,}", " ", text).strip()
+        if text:
+            cleaned.append(text)
+    return cleaned
+
+
+def user_search_note(search_available: bool, english: bool) -> str:
+    """给用户看的搜索说明，不写给模型的禁令。"""
+    if search_available:
+        return "Web search is available for this request." if english else "这次可以使用联网搜索。"
+    return "Web search is unavailable for this request." if english else "这次没有可用的联网搜索。"
+
+
+def user_advice_note(english: bool, comparison=None) -> str:
+    """给用户看的辅导说明，不写模型名或内部核对方式。"""
+    if comparison:
+        return (
+            "This coaching uses your question, confirmed records, and the uploaded resume and job description."
+            if english else
+            "下面的辅导根据你的问题、已确认记录，以及已上传的简历和职位描述写出。"
+        )
+    return (
+        "This coaching uses your question and confirmed records."
+        if english else
+        "下面的辅导根据你的问题和已确认记录写出。"
+    )
+
+
 def join_interview_list(items, english: bool) -> str:
     """连接面试反馈列表。先去掉条目末尾标点，避免出现 strategy., You。"""
     cleaned = []
@@ -1261,6 +1309,37 @@ def tidy_english_review_text(text: str) -> str:
     value = re.sub(r",\s*\.", ".", value)
     value = re.sub(r",\s*,+", ", ", value)
     return value
+
+
+def _end_sentence(text: str, english: bool) -> str:
+    value = (text or "").strip()
+    if not value:
+        return ""
+    if english:
+        return value if value[-1] in ".!?" else value + "."
+    return value if value[-1] in "。！？" else value + "。"
+
+
+def format_interview_clear(clear: str, present, missing, next_step: str, english: bool) -> str:
+    """把面试反馈拆成已有、还缺和下一步，避免几段话挤在一起。"""
+    existing = (clear or "").strip()
+    labeled = bool(re.search(r"\bPresent:|\bMissing:|已有：|还缺：", existing))
+    run_together = labeled and "\n" not in existing
+    if existing and not run_together and not labeled:
+        return tidy_english_review_text(existing) if english else existing
+    parts = []
+    if present:
+        joined = join_interview_list(present, english)
+        parts.append(_end_sentence(("Present: " if english else "已有：") + joined, english))
+    if missing:
+        joined = join_interview_list(missing, english)
+        parts.append(_end_sentence(("Missing: " if english else "还缺：") + joined, english))
+    step = (next_step or "").strip()
+    if step:
+        parts.append(_end_sentence(step, english))
+    if parts:
+        return "\n".join(parts)
+    return tidy_english_review_text(existing) if english else existing
 
 
 _JD_TITLE_EN = {
@@ -1689,7 +1768,7 @@ def apply_model_coaching(result: dict, raw: str, evidence: str, locale: str = "z
     # 以「公司」结尾的普通说法不改写，也不因此丢掉整份辅导。
     # 第三人称只改成人称，不因此丢掉辅导。
     updated = dict(result)
-    updated["known"] = address_as_user([str(item) for item in known], locale)
+    updated["known"] = readable_known_lines(address_as_user([str(item) for item in known], locale), locale)
     updated["missing"] = address_as_user([str(item) for item in missing], locale)
     updated["options"] = address_as_user(clean_options, locale)
     updated["next_step"] = address_as_user(next_step.strip(), locale)
@@ -1698,10 +1777,6 @@ def apply_model_coaching(result: dict, raw: str, evidence: str, locale: str = "z
     if data.get("problem_type") in PROBLEM_TYPES:
         updated["problem_type"] = data.get("problem_type")
     updated["advice_source"] = "model"
-    updated["advice_note"] = (
-        "The coaching text was written by deepseek-chat from the question, documents, and confirmed records. "
-        "Search and salary availability flags stay deterministic. Comparison is quote-checked against the uploaded documents."
-        if english else
-        "辅导文字由 deepseek-chat 根据问题、材料和已确认记录写出。搜索和薪资是否可用的标记仍是确定性核对。对比项会对照已上传材料做原文核对。"
-    )
+    updated["advice_note"] = user_advice_note(english, updated.get("comparison"))
+    updated["search_note"] = user_search_note(updated.get("search") == "available", english)
     return updated

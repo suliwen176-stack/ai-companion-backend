@@ -270,6 +270,12 @@ class CareerCoachTests(unittest.TestCase):
         gap_blob = " ".join(gap_known["known"])
         self.assertIn("财务核算", gap_blob)
         self.assertIn("产品经理", gap_blob)
+        self.assertIn("已上传的简历", gap_blob)
+        self.assertIn("已上传的职位描述", gap_blob)
+        self.assertNotIn("resume.txt", gap_blob)
+        self.assertNotIn("jd.txt", gap_blob)
+        self.assertNotIn("finance_resume.txt", gap_blob)
+        self.assertNotIn("pm_jd.txt", gap_blob)
         self.assertEqual(join_interview_list(["strategy.", "a campaign."], True), "strategy, a campaign")
         self.assertEqual(
             tidy_english_review_text("strategy., You do not describe"),
@@ -395,8 +401,10 @@ class CareerCoachTests(unittest.TestCase):
         good = apply_model_coaching(base, json_text(), "领导不认可我的成绩，怎么沟通", "zh-CN")
         self.assertEqual(good["advice_source"], "model")
         self.assertIn("绩效说明", good["next_step"])
-        self.assertIn("原文核对", good["advice_note"])
-        self.assertNotIn("对比、搜索和薪资标记仍是确定性核对", good["advice_note"])
+        self.assertNotIn("deepseek-chat", good["advice_note"])
+        self.assertNotIn("确定性核对", good["advice_note"])
+        self.assertNotIn("不要声称已经搜索过", good["search_note"])
+        self.assertIn("已确认记录", good["advice_note"])
         bad = apply_model_coaching(
             base,
             '{"known":["在某不知名公司做到总监"],"missing":[],"options":[{"option":"去谈","tradeoff":"快"}],"next_step":"按市场平均年薪 80 万去要价"}',

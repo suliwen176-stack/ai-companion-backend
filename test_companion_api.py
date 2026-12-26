@@ -1410,7 +1410,8 @@ class CompanionApiTests(unittest.TestCase):
         self.assertEqual(analyzed["next_step"], "")
         self.assertNotIn("方向、转岗", analyzed.get("clarifying_question") or "")
         self.assertEqual(analyzed["search"], "unavailable")
-        self.assertIn("不要声称已经搜索过", analyzed["search_note"])
+        self.assertNotIn("不要声称已经搜索过", analyzed["search_note"])
+        self.assertIn("联网搜索", analyzed["search_note"])
         self.assertEqual(analyzed["salary_data"], "unavailable")
 
         gap = self.client.post("/api/career/analyze", headers=headers, json={
@@ -1718,7 +1719,8 @@ class CompanionApiTests(unittest.TestCase):
         self.assertEqual(english["advice_source"], "unavailable")
         self.assertEqual(english["locale"], "en")
         self.assertIn("unavailable", english["advice_note"])
-        self.assertIn("Do not claim", english["search_note"])
+        self.assertNotIn("Do not claim", english["search_note"])
+        self.assertIn("unavailable", english["search_note"])
         self.assertIsNone(re.search(r"[\u4e00-\u9fff]", english["search_note"]))
         if previous_search is not None:
             os.environ["TAVILY_API_KEY"] = previous_search
@@ -1975,6 +1977,12 @@ class CompanionApiTests(unittest.TestCase):
         self.assertIn("财税数字化产品经理", prompts[0])
         self.assertEqual(gap["comparison"]["shared"], ["跨部门沟通协作"])
         self.assertNotIn("自己找", gap.get("next_step") or "")
+        self.assertTrue(any("已上传的简历" in item for item in gap.get("known") or []))
+        self.assertTrue(any("已上传的职位描述" in item for item in gap.get("known") or []))
+        self.assertFalse(any("resume.txt" in item or "jd.txt" in item for item in gap.get("known") or []))
+        self.assertNotIn("deepseek-chat", gap.get("advice_note") or "")
+        self.assertNotIn("确定性核对", gap.get("advice_note") or "")
+        self.assertNotIn("不要声称已经搜索过", gap.get("search_note") or "")
 
         def _offer(**kwargs):
             system = kwargs["messages"][0]["content"]
@@ -2097,6 +2105,43 @@ class CompanionApiTests(unittest.TestCase):
         self.assertEqual(cleaned["advice_source"], "model")
         self.assertNotIn(".,", cleaned["clear"])
         self.assertIn("strategy, You do not describe", cleaned["clear"])
+
+        def _run_together_review(**kwargs):
+            return _reply_raw(json.dumps({
+                "clear": (
+                    "Present: A stated action: posting more on social media "
+                    "Missing: A plan for turning complex tax and finance topics into material for a professional audience, "
+                    "A campaign planning process, A measurement approach, "
+                    "Specific metrics for judging whether the campaign is working, "
+                    "Relevance to the content marketing manager role "
+                    "Revise your answer to outline a campaign plan for a professional audience and name specific metrics you would use to judge its performance."
+                ),
+                "present": ["A stated action: posting more on social media"],
+                "missing": [
+                    "A plan for turning complex tax and finance topics into material for a professional audience",
+                    "A campaign planning process",
+                    "A measurement approach",
+                    "Specific metrics for judging whether the campaign is working",
+                    "Relevance to the content marketing manager role",
+                ],
+                "relevance": "related",
+                "next_step": "Revise your answer to outline a campaign plan for a professional audience and name specific metrics you would use to judge its performance.",
+            }))
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_run_together_review):
+            readable = self.client.post("/api/career/interview", headers=headers, json={
+                "action": "answer",
+                "question": "Tell me about a content marketing campaign you planned.",
+                "answer": "I posted more on social media.",
+                "locale": "en",
+            }).json()
+        self.assertEqual(readable["advice_source"], "model")
+        self.assertIn("Present:", readable["clear"])
+        self.assertIn("Missing:", readable["clear"])
+        self.assertIn("\n", readable["clear"])
+        self.assertNotIn("social media Missing:", readable["clear"])
+        self.assertNotIn("role Revise", readable["clear"])
+        self.assertRegex(readable["clear"], r"Present: .+\.\nMissing: .+\.\nRevise your answer")
 
     def test_dashscope_base_stays_beijing_until_configured(self):
         previous = os.environ.pop("DASHSCOPE_HTTP_BASE", None)

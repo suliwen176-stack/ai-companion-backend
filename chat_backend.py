@@ -39,6 +39,8 @@ from career_coach import (
     comparison_prompt,
     documents_relevant_to_question,
     extract_document_text,
+    uploaded_document_label,
+    format_interview_clear,
     interview_feedback,
     interview_question,
     interview_question_leaves_requested_role,
@@ -46,7 +48,10 @@ from career_coach import (
     join_interview_list,
     lookback_analysis,
     parse_interview_question,
+    readable_known_lines,
     tidy_english_review_text,
+    user_advice_note,
+    user_search_note,
 )
 from companion_career import (
     ai_disclosure_for_locale,
@@ -3338,6 +3343,17 @@ def analyze_career(req: CareerAnalyzeIn, request: Request):
     result = _career_desk_result(user.client_id, req.question, locale)
     result["status"] = "success"
     result["locale"] = locale
+    english = (locale or "").lower().startswith("en")
+    result["known"] = readable_known_lines(result.get("known") or [], locale)
+    documents = _career_documents(user.client_id)
+    if documents_relevant_to_question(req.question, result.get("problem_type") or "", documents):
+        for doc in documents:
+            label = uploaded_document_label(doc.get("kind") or "other", english)
+            if label not in result["known"]:
+                result["known"].append(label)
+    result["search_note"] = user_search_note(result.get("search") == "available", english)
+    if result.get("advice_source") == "model":
+        result["advice_note"] = user_advice_note(english, result.get("comparison"))
     return result
 
 
@@ -3422,10 +3438,11 @@ def career_interview(req: CareerInterviewIn, request: Request):
         data["missing"] = address_as_user(data["missing"], locale)
         data["next_step"] = address_as_user(next_step, locale)
         if english:
-            data["clear"] = tidy_english_review_text(data["clear"])
             data["present"] = [tidy_english_review_text(item) for item in data["present"]]
             data["missing"] = [tidy_english_review_text(item) for item in data["missing"]]
             data["next_step"] = tidy_english_review_text(data["next_step"])
+        data["clear"] = format_interview_clear(
+            data["clear"], data["present"], data["missing"], data["next_step"], english)
         data["status"] = "success"
         data["locale"] = locale
         data["advice_source"] = "model"
@@ -3454,7 +3471,8 @@ def career_interview(req: CareerInterviewIn, request: Request):
                 "Do not predict the interview result. Do not invent employers or salaries. "
                 "Address the reader as you. Do not write the candidate or the user. "
                 "Join English list items with commas only. Do not put a period before a comma. "
-                "Write the review in English.\n"
+                "Write clear as separate sentences for what is present, what is missing, and the next step. "
+                "Do not run those sections together. Write the review in English.\n"
                 if english else
                 "只用下面的证据审阅这段面试练习回答。返回 JSON，包含 clear、present、missing、relevance、next_step。"
                 "present 和 missing 必须是字符串列表。relevance 只能是 related、unclear 或 unchecked。"
