@@ -2387,6 +2387,223 @@ class CompanionApiTests(unittest.TestCase):
             else:
                 os.environ["TAVILY_API_KEY"] = previous
 
+    def test_english_transition_uses_matching_chinese_documents(self):
+        registered = self._register(locale="en")
+        headers = self._auth(registered.json()["token"])
+        self.client.post("/api/career/documents", headers=headers, json={
+            "kind": "resume", "filename": "resume.txt",
+            "text": "8年科技企业财税与合规经验，熟悉研发费用归集、高新申报、财务核算、跨部门沟通协作。",
+        })
+        self.client.post("/api/career/documents", headers=headers, json={
+            "kind": "jd", "filename": "jd.txt",
+            "text": "招聘财税数字化产品经理：要求具备产品需求调研、方案设计、跨部门沟通协作、熟悉SQL和原型文档编写，有产品经理经验优先。",
+        })
+        prompts = []
+
+        def _gap(**kwargs):
+            system = kwargs["messages"][0]["content"]
+            if "给这个职业问题分类" in system or "Classify" in system:
+                return _reply_raw('{"problem_type":"transition"}')
+            if "比较简历和职位描述" in system or "Compare the resume" in system:
+                return _reply_raw(json.dumps({
+                    "shared": [{
+                        "item": "cross-team collaboration",
+                        "resume_quote": "跨部门沟通协作",
+                        "jd_quote": "跨部门沟通协作",
+                    }],
+                    "missing_from_resume": [{
+                        "item": "SQL",
+                        "jd_quote": "熟悉SQL",
+                    }],
+                    "only_in_resume": [{
+                        "item": "financial accounting",
+                        "resume_quote": "财务核算",
+                    }],
+                }, ensure_ascii=False))
+            prompts.append(system)
+            payload = {
+                "problem_type": "transition",
+                "known": ["The saved resume is finance and the saved job description is product manager"],
+                "missing": ["A product-requirement example is not written yet"],
+                "options": [{"option": "Write one gap from the saved documents", "tradeoff": "You still need an example"}],
+                "next_step": "Tonight write one gap from the saved resume and job description",
+                "clarifying_question": "",
+            }
+            return _reply_raw(json.dumps(payload, ensure_ascii=False))
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_gap):
+            gap = self.client.post("/api/career/analyze", headers=headers, json={
+                "question": "I want to move from finance to product manager. What is the gap?",
+                "locale": "en",
+            }).json()
+        self.assertEqual(gap["advice_source"], "model")
+        self.assertTrue(prompts)
+        self.assertIn("财务核算", prompts[0])
+        self.assertIn("财税数字化产品经理", prompts[0])
+        self.assertEqual(gap["comparison"]["shared"], ["cross-team collaboration"])
+        self.assertTrue(any("Uploaded resume" in item for item in gap.get("known") or []))
+        self.assertTrue(any("Uploaded job description" in item for item in gap.get("known") or []))
+
+    def test_english_locale_retries_chinese_coaching_then_falls_back(self):
+        registered = self._register(locale="en")
+        headers = self._auth(registered.json()["token"])
+        self.client.put("/api/transition", headers=headers, json={
+            "from_role": "财务", "to_role": "产品经理", "context_note": "在职"})
+        calls = {"n": 0}
+
+        def _chinese(**kwargs):
+            system = kwargs["messages"][0]["content"]
+            if "给这个职业问题分类" in system or "Classify" in system:
+                return _reply_raw('{"problem_type":"transition"}')
+            if "比较简历和职位描述" in system or "Compare the resume" in system:
+                raise AssertionError("no documents to compare")
+            calls["n"] += 1
+            payload = {
+                "problem_type": "transition",
+                "known": ["已记录的方向是财务到产品经理"],
+                "missing": ["还没写差距"],
+                "options": [{"option": "先写下一项差距", "tradeoff": "还要补例子"}],
+                "next_step": "今晚写下一项差距",
+                "clarifying_question": "你现在最想先补哪一项？",
+            }
+            return _reply_raw(json.dumps(payload, ensure_ascii=False))
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_chinese):
+            analyzed = self.client.post("/api/career/analyze", headers=headers, json={
+                "question": "我想从财务转产品经理，差距在哪",
+                "locale": "en",
+            }).json()
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(analyzed["advice_source"], "unavailable")
+        blob = json.dumps({
+            "clarifying_question": analyzed.get("clarifying_question"),
+            "missing": analyzed.get("missing"),
+            "options": analyzed.get("options"),
+            "next_step": analyzed.get("next_step"),
+        }, ensure_ascii=False)
+        self.assertIsNone(re.search(r"[\u4e00-\u9fff]", blob))
+        saved = self.client.get("/api/transition", headers=headers).json()
+        self.assertEqual(saved["transition"]["from_role"], "财务")
+        self.assertEqual(saved["transition"]["to_role"], "产品经理")
+
+        def _retry_english(**kwargs):
+            system = kwargs["messages"][0]["content"]
+            if "给这个职业问题分类" in system or "Classify" in system:
+                return _reply_raw('{"problem_type":"salary"}')
+            calls["n"] += 1
+            if "Write strictly in English" not in system:
+                payload = {
+                    "problem_type": "salary",
+                    "known": ["已记录方向"],
+                    "missing": ["薪资还没写"],
+                    "options": [{"option": "先写下你已有的薪资范围", "tradeoff": "还不能比较"}],
+                    "next_step": "今晚写下你已有的薪资范围",
+                    "clarifying_question": "",
+                }
+                return _reply_raw(json.dumps(payload, ensure_ascii=False))
+            payload = {
+                "problem_type": "salary",
+                "known": ["Direction on file: 财务 → 产品经理."],
+                "missing": ["Your current pay range is not written"],
+                "options": [{"option": "Compare pay with your 财务 → 产品经理 transition", "tradeoff": "Needs your own numbers"}],
+                "next_step": "Write the pay range you already have",
+                "clarifying_question": "",
+            }
+            return _reply_raw(json.dumps(payload, ensure_ascii=False))
+
+        calls["n"] = 0
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_retry_english):
+            salary = self.client.post("/api/career/analyze", headers=headers, json={
+                "question": "我想涨薪，怎么谈",
+                "locale": "en",
+            }).json()
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(salary["advice_source"], "model")
+        salary_blob = json.dumps({
+            "known": salary.get("known"),
+            "missing": salary.get("missing"),
+            "options": salary.get("options"),
+            "next_step": salary.get("next_step"),
+            "clarifying_question": salary.get("clarifying_question"),
+        }, ensure_ascii=False)
+        self.assertNotIn("财务", salary_blob)
+        self.assertNotIn("产品经理", salary_blob)
+        self.assertIn("finance", salary_blob)
+        self.assertIn("product manager", salary_blob)
+        self.assertIsNone(re.search(r"[\u4e00-\u9fff]", salary_blob))
+
+    def test_capability_question_uses_matching_saved_jd(self):
+        registered = self._register(locale="zh-CN")
+        headers = self._auth(registered.json()["token"])
+        self.client.post("/api/career/documents", headers=headers, json={
+            "kind": "resume", "filename": "resume.txt",
+            "text": "8年科技企业财税与合规经验，熟悉研发费用归集、高新申报、财务核算、跨部门沟通协作。",
+        })
+        self.client.post("/api/career/documents", headers=headers, json={
+            "kind": "jd", "filename": "jd.txt",
+            "text": "招聘财税数字化产品经理：要求具备产品需求调研、方案设计、跨部门沟通协作、熟悉SQL和原型文档编写，有产品经理经验优先。",
+        })
+        prompts = []
+
+        def _capability(**kwargs):
+            system = kwargs["messages"][0]["content"]
+            if "给这个职业问题分类" in system or "Classify" in system:
+                return _reply_raw('{"problem_type":"skill_gap"}')
+            if "比较简历和职位描述" in system or "Compare the resume" in system:
+                raise AssertionError("a single-role capability question should not compare both documents")
+            prompts.append(system)
+            payload = {
+                "problem_type": "skill_gap",
+                "known": ["已保存的职位描述写了产品需求调研和SQL"],
+                "missing": ["你还没对照自己做过的例子"],
+                "options": [{"option": "对照已保存的职位描述写下一项已有能力", "tradeoff": "还要补例子"}],
+                "next_step": "今晚对照已保存的职位描述写下一项已有能力",
+                "clarifying_question": "",
+            }
+            return _reply_raw(json.dumps(payload, ensure_ascii=False))
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_capability):
+            analyzed = self.client.post("/api/career/analyze", headers=headers, json={
+                "question": "产品经理现在需要什么能力",
+            }).json()
+        self.assertEqual(analyzed["advice_source"], "model")
+        self.assertTrue(prompts)
+        self.assertIn("财税数字化产品经理", prompts[0])
+        self.assertNotIn("财务核算", prompts[0])
+        self.assertTrue(any("已上传的职位描述" in item for item in analyzed.get("known") or []))
+        self.assertNotIn("自己找", analyzed.get("next_step") or "")
+        self.assertNotIn("search_snippets", analyzed)
+
+        other = self._register(locale="zh-CN")
+        other_headers = self._auth(other.json()["token"])
+        self.client.post("/api/career/documents", headers=other_headers, json={
+            "kind": "jd", "filename": "jd.txt",
+            "text": "大客户经理 商务谈判与合同签订 熟练使用CRM系统",
+        })
+
+        def _other(**kwargs):
+            system = kwargs["messages"][0]["content"]
+            if "给这个职业问题分类" in system or "Classify" in system:
+                return _reply_raw('{"problem_type":"skill_gap"}')
+            if "比较简历和职位描述" in system or "Compare the resume" in system:
+                raise AssertionError("a different-role JD should not be compared")
+            self.assertNotIn("大客户经理", system)
+            payload = {
+                "problem_type": "skill_gap",
+                "known": ["还没保存对得上的职位描述"],
+                "missing": ["产品经理的具体要求还没写"],
+                "options": [{"option": "先找一份产品经理职位描述", "tradeoff": "现在还不能对照"}],
+                "next_step": "今晚找一份产品经理职位描述",
+                "clarifying_question": "",
+            }
+            return _reply_raw(json.dumps(payload, ensure_ascii=False))
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_other):
+            unmatched = self.client.post("/api/career/analyze", headers=other_headers, json={
+                "question": "产品经理现在需要什么能力",
+            }).json()
+        self.assertFalse(any("已上传的职位描述" in item for item in unmatched.get("known") or []))
+
     def test_dashscope_base_stays_beijing_until_configured(self):
         previous = os.environ.pop("DASHSCOPE_HTTP_BASE", None)
         try:

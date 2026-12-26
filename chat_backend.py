@@ -36,6 +36,7 @@ from career_coach import (
     career_prompt_block,
     classification_prompt,
     coaching_prompt,
+    coaching_wrong_language,
     comparison_prompt,
     career_needs_outside_facts,
     documents_relevant_to_question,
@@ -3257,11 +3258,14 @@ def _career_desk_result(client_id: str, question: str, locale: str) -> dict:
             result["comparison"] = comparison
         elif not compare_documents:
             result["comparison"] = None
-        def _coach_once():
+        def _coach_once(lead=""):
+            prompt = coaching_prompt(result, question, locale, coach_documents)
+            if lead:
+                prompt = lead + prompt
             response = client_chat.chat.completions.create(
                 model="deepseek-chat",
                 messages=[
-                    {"role": "system", "content": coaching_prompt(result, question, locale, coach_documents)},
+                    {"role": "system", "content": prompt},
                     {"role": "user", "content": question or ""},
                 ],
                 temperature=0.2,
@@ -3271,10 +3275,18 @@ def _career_desk_result(client_id: str, question: str, locale: str) -> dict:
                 result, (response.choices[0].message.content or "").strip(), evidence, locale)
 
         coached = _coach_once()
-        if coached.get("advice_source") != "model":
-            # 校验失败时再写一次，避免偶发格式问题直接丢掉辅导
-            coached = _coach_once()
-        if coached.get("advice_source") != "model":
+        wrong_language = (
+            coached.get("advice_source") == "model" and coaching_wrong_language(coached, locale)
+        )
+        if coached.get("advice_source") != "model" or wrong_language:
+            # 校验失败或语言不对时再写一次。英文 locale 必须出英文，中文 locale 必须出中文。
+            lead = (
+                "Write strictly in English. Do not use Chinese characters.\n"
+                if (locale or "").lower().startswith("en") else
+                "请用中文回答。\n"
+            )
+            coached = _coach_once(lead if wrong_language or coached.get("advice_source") == "model" else "")
+        if coached.get("advice_source") != "model" or coaching_wrong_language(coached, locale):
             kept = dict(fallback)
             kept["problem_type"] = result.get("problem_type") or fallback.get("problem_type")
             kept["comparison"] = result.get("comparison")

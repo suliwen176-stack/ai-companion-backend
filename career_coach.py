@@ -523,8 +523,8 @@ def _known_lines(profile, goals, checkins, memories, documents, english: bool) -
     if profile.get("from_role") or profile.get("to_role"):
         if english:
             lines.append(
-                f"Direction on file: {profile.get('from_role') or 'not written'} → "
-                f"{profile.get('to_role') or 'not written'}."
+                f"Direction on file: {english_role_label(profile.get('from_role') or '') or 'not written'} → "
+                f"{english_role_label(profile.get('to_role') or '') or 'not written'}."
             )
         else:
             lines.append(
@@ -1173,7 +1173,68 @@ def interview_feedback(answer: str, locale: str = "zh-CN", question: str = "", r
 def _clean_role_name(value: str) -> str:
     text = (value or "").strip()
     text = re.sub(r"[，,。？?！!：:].*$", "", text).strip()
+    text = re.sub(r"^(a|an|the)\s+", "", text, flags=re.I).strip()
+    text = re.sub(r"\s+(what|which|skills?)\b.*$", "", text, flags=re.I).strip()
     text = re.sub(r"(的)?(岗位|工作|职位|差距|差在哪)$", "", text).strip()
+    return text
+
+
+# 中英文岗位名对到同一组，方便英文问题对上中文材料
+_ROLE_ALIAS_GROUPS = (
+    ("finance", "financial", "财务", "财务专员", "财税"),
+    ("product manager", "product management", "产品经理"),
+    ("sales", "销售", "销售代表"),
+    ("key account manager", "大客户经理"),
+    ("enterprise digitalization", "企业数字化"),
+    ("content marketing manager", "内容营销经理"),
+)
+
+_ROLE_EN = {
+    "财务": "finance",
+    "财务专员": "finance specialist",
+    "财税": "tax and finance",
+    "产品经理": "product manager",
+    "销售": "sales",
+    "销售代表": "sales representative",
+    "大客户经理": "key account manager",
+    "企业数字化": "enterprise digitalization",
+    "内容营销经理": "content marketing manager",
+}
+
+
+def role_match_terms(role: str) -> list:
+    """一个岗位名对应的中英文说法。"""
+    cleaned = _clean_role_name(role)
+    terms = [cleaned] if cleaned else []
+    lowered = cleaned.lower()
+    for group in _ROLE_ALIAS_GROUPS:
+        group_l = [item.lower() for item in group]
+        if lowered in group_l:
+            for item in group:
+                if item not in terms:
+                    terms.append(item)
+    return terms
+
+
+def role_appears_in_text(role: str, text: str) -> bool:
+    blob = text or ""
+    lowered = blob.lower()
+    for term in role_match_terms(role):
+        if term and term.lower() in lowered:
+            return True
+    return False
+
+
+def english_role_label(role: str) -> str:
+    """英文句子里用已知的英文岗位名，不改已保存的方向原文。"""
+    text = (role or "").strip()
+    if not text:
+        return text
+    if text in _ROLE_EN:
+        return _ROLE_EN[text]
+    for zh, en in _ROLE_EN.items():
+        if zh in text:
+            text = text.replace(zh, en)
     return text
 
 
@@ -1192,12 +1253,18 @@ def named_roles_in_question(question: str) -> list:
         if single:
             roles.append(_clean_role_name(single.group(1)))
     english_pair = re.search(
-        r"from\s+([A-Za-z][A-Za-z0-9 /-]{1,40}?)\s+to\s+([A-Za-z][A-Za-z0-9 /-]{1,40})",
+        r"from\s+([A-Za-z][A-Za-z0-9 /-]{1,40}?)\s+(?:to|into)\s+([A-Za-z][A-Za-z0-9 /-]{1,40}?)(?=\s*[?.!,]|\s+what|\s+which|$)",
         text,
         re.I,
     )
     if english_pair:
         roles.extend([_clean_role_name(english_pair.group(1)), _clean_role_name(english_pair.group(2))])
+    # 问题里直接点名的岗位也算，例如「产品经理现在需要什么能力」
+    for group in _ROLE_ALIAS_GROUPS:
+        for term in sorted(group, key=len, reverse=True):
+            if re.search(re.escape(term), text, re.I):
+                roles.append(term)
+                break
     cleaned = []
     for role in roles:
         if role and role not in cleaned and role not in {"哪", "哪里", "什么"}:
@@ -1213,8 +1280,7 @@ def documents_cover_named_roles(question: str, documents=None) -> bool:
     blob = "\n".join((doc.get("text") or "") for doc in (documents or []))
     if not blob.strip():
         return False
-    lowered = blob.lower()
-    return all(role.lower() in lowered for role in roles)
+    return all(role_appears_in_text(role, blob) for role in roles)
 
 
 def documents_relevant_to_question(question: str, problem_type: str = "", documents=None) -> bool:
@@ -1270,6 +1336,18 @@ def saved_documents_for_question(question: str, problem_type: str = "", document
         return []
     if open_next_job_question(question):
         return [doc for doc in docs if doc.get("kind") == "resume"]
+    roles = named_roles_in_question(question)
+    explicit = asks_to_compare_uploaded_documents(question) or bool(re.search(
+        r"简历|履历|职位描述|岗位描述|\bjd\b|resume|job description|\bcv\b|下一份|next job",
+        question or "",
+        re.I,
+    ))
+    # 只点名了岗位时，只使用对得上这些岗位的材料
+    if roles and not explicit:
+        return [
+            doc for doc in docs
+            if any(role_appears_in_text(role, doc.get("text") or "") for role in roles)
+        ]
     return docs
 
 
@@ -1682,6 +1760,8 @@ def coaching_prompt(result: dict, question: str, locale: str = "zh-CN", document
             "If the user asks what the next job should be and has not named a target role or asked to compare documents, do not treat a saved job description as the chosen next job. Use a resume only as experience background, and help the user explore directions. "
             "Do not invent an employer, salary, search result, or job count. "
             "If the situation is unclear, ask one question about your situation. Do not ask you to pick a category. "
+            "Write every user-facing sentence in English, even if the question is in Chinese. "
+            "Use English role names such as finance and product manager when the saved direction uses 财务 or 产品经理. "
             "Write every user-facing sentence to the reader as you. Do not write the user, the candidate, or 对方. "
             "Use English punctuation in lists. "
             "If search is unavailable, do not say a search was done. "
@@ -1696,6 +1776,7 @@ def coaching_prompt(result: dict, question: str, locale: str = "zh-CN", document
         "如果用户只问下一份做什么，没有点名目标岗位，也没有要求对照材料，不要把已保存的职位描述当成已经选定的下一份工作。简历只作为经历背景，下一步帮用户探索方向。"
         "options 是含 option 和 tradeoff 的列表。不要编造公司、薪资、搜索结果或岗位数量。"
         "情况不清时，只问一个关于你处境的问题，不要让你挑选分类。"
+        "写给用户看的句子必须是中文，即使用户用英文提问。"
         "写给用户看的句子用「你」或不使用人称，不要写对方、用户、提问者。"
         "搜索不可用时，不要说已经搜索过。如果证据里有搜索摘要，只使用这些来源，不要编造薪资、公司或岗位数量。"
         "known 和 missing 是字符串列表。next_step 是一件能核对的事。\n"
@@ -1988,6 +2069,40 @@ def address_as_user(value, locale: str = "zh-CN"):
     return value
 
 
+def localize_direction_labels(value, locale: str = "zh-CN"):
+    """英文辅导里把已知的中文岗位名换成英文，不改数据库里的方向。"""
+    if not _english(locale):
+        return value
+    if isinstance(value, str):
+        return english_role_label(value)
+    if isinstance(value, list):
+        return [localize_direction_labels(item, locale) for item in value]
+    if isinstance(value, dict):
+        return {key: localize_direction_labels(item, locale) for key, item in value.items()}
+    return value
+
+
+def coaching_wrong_language(result: dict, locale: str = "zh-CN") -> bool:
+    """用户能看到的辅导语言必须跟 locale 一致。"""
+    known = []
+    for line in (result or {}).get("known") or []:
+        text = str(line)
+        # 简历和职位描述摘录可以保留原文语言
+        if re.match(r"^(简历原文：|职位描述原文：|材料原文：|Resume: |Job description: |Document: )", text):
+            continue
+        known.append(text)
+    blob = json.dumps({
+        "clarifying_question": (result or {}).get("clarifying_question"),
+        "known": known,
+        "missing": (result or {}).get("missing"),
+        "options": (result or {}).get("options"),
+        "next_step": (result or {}).get("next_step"),
+    }, ensure_ascii=False)
+    if _english(locale):
+        return bool(re.search(r"[\u4e00-\u9fff]", blob))
+    return bool(re.search(r"[A-Za-z]{4,}", blob)) and not re.search(r"[\u4e00-\u9fff]", blob)
+
+
 def apply_model_coaching(result: dict, raw: str, evidence: str, locale: str = "zh-CN") -> dict:
     """模型结果能核对时采用。编造或格式不对时保持有限核对。"""
     english = _english(locale)
@@ -2029,12 +2144,21 @@ def apply_model_coaching(result: dict, raw: str, evidence: str, locale: str = "z
     # 以「公司」结尾的普通说法不改写，也不因此丢掉整份辅导。
     # 第三人称只改成人称，不因此丢掉辅导。
     updated = dict(result)
-    updated["known"] = readable_known_lines(address_as_user([str(item) for item in known], locale), locale)
-    updated["missing"] = address_as_user([str(item) for item in missing], locale)
-    updated["options"] = address_as_user(clean_options, locale)
-    updated["next_step"] = address_as_user(next_step.strip(), locale)
+    known_lines = []
+    for item in address_as_user([str(item) for item in known], locale):
+        # 材料摘录保留原文，只改方向和辅导句子里的岗位名
+        if re.match(r"^(简历原文：|职位描述原文：|材料原文：|Resume: |Job description: |Document: )", item):
+            known_lines.append(item)
+        else:
+            known_lines.append(localize_direction_labels(item, locale))
+    updated["known"] = readable_known_lines(known_lines, locale)
+    updated["missing"] = localize_direction_labels(
+        address_as_user([str(item) for item in missing], locale), locale)
+    updated["options"] = localize_direction_labels(address_as_user(clean_options, locale), locale)
+    updated["next_step"] = localize_direction_labels(address_as_user(next_step.strip(), locale), locale)
     if clarifying:
-        updated["clarifying_question"] = address_as_user(clarifying, locale)
+        updated["clarifying_question"] = localize_direction_labels(
+            address_as_user(clarifying, locale), locale)
     if data.get("problem_type") in PROBLEM_TYPES:
         updated["problem_type"] = data.get("problem_type")
     updated["advice_source"] = "model"

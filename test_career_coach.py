@@ -21,6 +21,11 @@ from career_coach import (
     address_as_user,
     coaching_prompt,
     parse_interview_question,
+    named_roles_in_question,
+    documents_cover_named_roles,
+    saved_documents_for_question,
+    coaching_wrong_language,
+    localize_direction_labels,
 )
 
 
@@ -755,6 +760,110 @@ class CareerCoachTests(unittest.TestCase):
         self.assertNotIn("the candidate", english_blob)
         self.assertNotIn("ask you", english["next_step"].lower())
         self.assertEqual(english["next_step"], "List salary, location, and start date")
+
+    def test_english_roles_match_chinese_documents(self):
+        docs = [
+            {"kind": "resume", "text": "8年科技企业财税与合规经验，熟悉财务核算。"},
+            {"kind": "jd", "text": "招聘财税数字化产品经理：要求熟悉SQL。"},
+        ]
+        self.assertEqual(
+            named_roles_in_question("I want to move from finance to product manager. What is the gap?"),
+            ["finance", "product manager"],
+        )
+        self.assertEqual(
+            named_roles_in_question("How do I move from finance to a product manager?"),
+            ["finance", "product manager"],
+        )
+        self.assertIn(
+            "product management",
+            named_roles_in_question(
+                "I am moving from finance into product management. What skills am I missing?"),
+        )
+        self.assertTrue(documents_cover_named_roles(
+            "I want to move from finance to product manager. What is the gap?", docs))
+        self.assertTrue(documents_cover_named_roles(
+            "How do I move from finance to a product manager?", docs))
+        self.assertTrue(documents_cover_named_roles(
+            "I am moving from finance into product management. What skills am I missing?", docs))
+        self.assertTrue(documents_relevant_to_question(
+            "I want to move from finance to product manager. What is the gap?", "transition", docs))
+        used = saved_documents_for_question(
+            "I want to move from finance to product manager. What is the gap?", "transition", docs)
+        self.assertEqual({doc["kind"] for doc in used}, {"resume", "jd"})
+        sales_docs = [
+            {"kind": "resume", "text": "销售经验 开发新客户 维护客户关系"},
+            {"kind": "jd", "text": "大客户经理 商务谈判 熟练使用CRM系统"},
+        ]
+        self.assertFalse(documents_relevant_to_question(
+            "I want to move into product management, but I have no user research experience.",
+            "skill_gap",
+            sales_docs,
+        ))
+        self.assertFalse(documents_relevant_to_question(
+            "I have worked for five years and want to change industries, but I do not know where to go.",
+            "direction",
+            sales_docs,
+        ))
+        self.assertFalse(documents_relevant_to_question("I have two offers. How should I choose?", "direction", sales_docs))
+        self.assertFalse(documents_relevant_to_question("加班太多怎么谈", "workplace", sales_docs))
+        self.assertFalse(documents_relevant_to_question("竞业协议要注意什么", "workplace", sales_docs))
+        next_docs = saved_documents_for_question(
+            "我想离职但不知道下一份做什么",
+            "direction",
+            docs,
+        )
+        self.assertEqual([doc["kind"] for doc in next_docs], ["resume"])
+
+    def test_named_role_capability_uses_matching_saved_jd(self):
+        docs = [
+            {"kind": "resume", "text": "8年科技企业财税与合规经验，熟悉财务核算。"},
+            {"kind": "jd", "text": "招聘财税数字化产品经理：要求熟悉SQL和原型文档编写。"},
+        ]
+        self.assertTrue(documents_relevant_to_question("产品经理现在需要什么能力", "skill_gap", docs))
+        used = saved_documents_for_question("产品经理现在需要什么能力", "skill_gap", docs)
+        self.assertEqual([doc["kind"] for doc in used], ["jd"])
+        self.assertIn("产品经理", used[0]["text"])
+        other = [
+            {"kind": "resume", "text": "销售经验 开发新客户"},
+            {"kind": "jd", "text": "大客户经理 商务谈判"},
+        ]
+        self.assertFalse(documents_relevant_to_question("产品经理现在需要什么能力", "skill_gap", other))
+        self.assertEqual(saved_documents_for_question("产品经理现在需要什么能力", "skill_gap", other), [])
+
+    def test_english_coaching_rewrites_known_chinese_roles(self):
+        coached = apply_model_coaching(
+            {"problem_type": "salary", "known": [], "missing": [], "options": [], "next_step": "",
+             "search": "unavailable", "comparison": None},
+            json.dumps({
+                "problem_type": "salary",
+                "known": ["Direction on file: 财务 → 产品经理."],
+                "missing": ["Pay details are not written"],
+                "options": [{"option": "Compare pay with your 财务 → 产品经理 transition", "tradeoff": "Needs your own numbers"}],
+                "next_step": "Write the pay range you already have for the 产品经理 role",
+                "clarifying_question": "",
+            }, ensure_ascii=False),
+            "Direction on file: finance → product manager.",
+            "en",
+        )
+        blob = json.dumps(coached, ensure_ascii=False)
+        self.assertNotIn("财务", blob)
+        self.assertNotIn("产品经理", blob)
+        self.assertIn("finance", blob)
+        self.assertIn("product manager", blob)
+        self.assertFalse(coaching_wrong_language(coached, "en"))
+        self.assertEqual(
+            localize_direction_labels("your 财务 → 产品经理 transition", "en"),
+            "your finance → product manager transition",
+        )
+        chinese = {
+            "clarifying_question": "你现在最想先补哪一项？",
+            "known": ["已记录的方向：财务 → 产品经理。"],
+            "missing": ["还没写差距"],
+            "options": [{"option": "先写下一项差距", "tradeoff": "还要补例子"}],
+            "next_step": "今晚写下一项差距",
+        }
+        self.assertTrue(coaching_wrong_language(chinese, "en"))
+        self.assertFalse(coaching_wrong_language(chinese, "zh-CN"))
 
     def test_interview_question_survives_extra_fields_and_truncation(self):
         extra = parse_interview_question(
