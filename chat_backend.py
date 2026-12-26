@@ -3392,6 +3392,29 @@ def upload_career_document(req: CareerDocumentIn, request: Request):
         db.close()
 
 
+@app.delete("/api/career/documents/{doc_id}")
+def delete_career_document(doc_id: int, request: Request, locale: str = ""):
+    """只删除当前登录用户自己的一份职业材料。"""
+    user = require_user(request)
+    english = _viewer_locale(request, user, locale) == "en"
+    if not (DB_READY and SessionLocal):
+        return {"status": "error", "message": _copy(english, "数据库未就绪", "Database is not ready.")}
+    db = SessionLocal()
+    try:
+        row = db.query(CareerDocument).filter(
+            CareerDocument.id == doc_id,
+            CareerDocument.client_id == user.client_id,
+        ).first()
+        if not row:
+            raise HTTPException(status_code=404, detail=_copy(
+                english, "没有这份材料", "That document was not found."))
+        db.delete(row)
+        db.commit()
+        return {"status": "ok", "deleted_id": doc_id}
+    finally:
+        db.close()
+
+
 @app.post("/api/career/intake")
 def career_intake(req: CareerIntakeIn, request: Request):
     """保存转型方向，并返回这一轮可核对的职业简报。"""

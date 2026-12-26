@@ -2047,9 +2047,23 @@ def address_as_user(value, locale: str = "zh-CN"):
             )
             def _you(match, word):
                 return word[0].upper() + word[1:] if match.group(0)[0].isupper() else word
+            # 所有格先改，避免 the user's 变成 you's
+            text = re.sub(r"\bthe user's\b", lambda m: _you(m, "your"), text, flags=re.I)
+            text = re.sub(r"\bthe candidate's\b", lambda m: _you(m, "your"), text, flags=re.I)
             text = re.sub(r"\bthe user has\b", lambda m: _you(m, "you have"), text, flags=re.I)
             text = re.sub(r"\bthe user is\b", lambda m: _you(m, "you are"), text, flags=re.I)
-            text = re.sub(r"\bthe user\b", lambda m: _you(m, "you"), text, flags=re.I)
+            text = re.sub(r"\bthe user should\b", lambda m: _you(m, "you should"), text, flags=re.I)
+            text = re.sub(r"\bthe user can\b", lambda m: _you(m, "you can"), text, flags=re.I)
+            text = re.sub(r"\bthe user may\b", lambda m: _you(m, "you may"), text, flags=re.I)
+            text = re.sub(r"\bthe user needs to\b", lambda m: _you(m, "you need to"), text, flags=re.I)
+            text = re.sub(r"\bthe user wants to\b", lambda m: _you(m, "you want to"), text, flags=re.I)
+            # 产品/UX 复合词保持原样，其余指向读者的 the user 改成 you
+            text = re.sub(
+                r"\bthe user\b(?!\s+(?:problem|research|journey|experience|needs|interview|feedback|story|flow|interface)\b)",
+                lambda m: _you(m, "you"),
+                text,
+                flags=re.I,
+            )
             text = re.sub(r"\bthe candidate has\b", lambda m: _you(m, "you have"), text, flags=re.I)
             text = re.sub(r"\bthe candidate is\b", lambda m: _you(m, "you are"), text, flags=re.I)
             text = re.sub(r"\bthe candidate\b", lambda m: _you(m, "you"), text, flags=re.I)

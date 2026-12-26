@@ -2604,6 +2604,49 @@ class CompanionApiTests(unittest.TestCase):
             }).json()
         self.assertFalse(any("已上传的职位描述" in item for item in unmatched.get("known") or []))
 
+    def test_delete_own_career_document_only(self):
+        registered = self._register(locale="zh-CN")
+        headers = self._auth(registered.json()["token"])
+        self.client.post("/api/memories", headers=headers, json={"content": "先核对已保存的简历"})
+        created_goal = self.client.post("/api/goals", headers=headers, json={
+            "title": "写出转型第一步", "progress": 0})
+        self.assertEqual(created_goal.json()["status"], "success")
+        resume = self.client.post("/api/career/documents", headers=headers, json={
+            "kind": "resume", "filename": "resume.txt",
+            "text": "财务分析 Excel 预算",
+        }).json()
+        jd = self.client.post("/api/career/documents", headers=headers, json={
+            "kind": "jd", "filename": "jd.txt",
+            "text": "产品经理 需求分析",
+        }).json()
+        resume_id = resume["document"]["id"]
+        jd_id = jd["document"]["id"]
+
+        denied = self.client.delete(f"/api/career/documents/{resume_id}")
+        self.assertEqual(denied.status_code, 401)
+
+        other = self._register(locale="zh-CN")
+        other_headers = self._auth(other.json()["token"])
+        stolen = self.client.delete(
+            f"/api/career/documents/{resume_id}", headers=other_headers)
+        self.assertEqual(stolen.status_code, 404)
+        still = self.client.get("/api/career/documents", headers=headers).json()
+        self.assertEqual({doc["id"] for doc in still["documents"]}, {resume_id, jd_id})
+
+        missing = self.client.delete("/api/career/documents/99999999", headers=headers)
+        self.assertEqual(missing.status_code, 404)
+
+        deleted = self.client.delete(
+            f"/api/career/documents/{resume_id}", headers=headers)
+        self.assertEqual(deleted.status_code, 200)
+        self.assertEqual(deleted.json(), {"status": "ok", "deleted_id": resume_id})
+        left = self.client.get("/api/career/documents", headers=headers).json()
+        self.assertEqual([doc["id"] for doc in left["documents"]], [jd_id])
+        memories = self.client.get("/api/memories", headers=headers).json()
+        self.assertTrue(any("先核对已保存的简历" in (item.get("content") or "") for item in memories.get("memories") or []))
+        goals = self.client.get("/api/transition", headers=headers).json()
+        self.assertTrue(any(item.get("title") == "写出转型第一步" for item in goals.get("goals") or []))
+
     def test_dashscope_base_stays_beijing_until_configured(self):
         previous = os.environ.pop("DASHSCOPE_HTTP_BASE", None)
         try:

@@ -739,6 +739,33 @@ class CareerCoachTests(unittest.TestCase):
             "List stakeholders.",
         )
         self.assertNotIn("Ask you", address_as_user("Ask the candidate to list stakeholders.", "en"))
+        self.assertEqual(address_as_user("the user's resume", "en"), "your resume")
+        self.assertEqual(address_as_user("The candidate's answer", "en"), "Your answer")
+        self.assertEqual(address_as_user("the user has two offers", "en"), "you have two offers")
+        self.assertEqual(address_as_user("The user is considering a switch", "en"), "You are considering a switch")
+        self.assertEqual(address_as_user("the user should list the dates", "en"), "you should list the dates")
+        self.assertEqual(address_as_user("the user can compare both offers", "en"), "you can compare both offers")
+        self.assertEqual(address_as_user("the user may need more time", "en"), "you may need more time")
+        self.assertEqual(address_as_user("the user needs to write one example", "en"), "you need to write one example")
+        self.assertEqual(address_as_user("the user wants to change roles", "en"), "you want to change roles")
+        self.assertEqual(
+            address_as_user("Which constraint matters most to the user?", "en"),
+            "Which constraint matters most to you?",
+        )
+        for phrase in (
+            "the user problem",
+            "the user research",
+            "the user journey",
+            "the user experience",
+            "the user needs",
+            "the user interview",
+            "the user feedback",
+            "the user story",
+            "the user flow",
+            "the user interface",
+            "Write the user problem and the user journey.",
+        ):
+            self.assertEqual(address_as_user(phrase, "en"), phrase, phrase)
         english = apply_model_coaching(
             base,
             '{"known":["the user has two offers"],"missing":["the candidate has not listed salary"],'
