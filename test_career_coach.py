@@ -326,6 +326,8 @@ class CareerCoachTests(unittest.TestCase):
         self.assertFalse(career_needs_outside_facts("领导不认可我的成绩，怎么沟通", "workplace"))
         self.assertFalse(career_needs_outside_facts("我现在需要什么帮助", "unclear"))
         self.assertTrue(career_needs_outside_facts("产品经理现在需要什么技能", "skill_gap"))
+        self.assertTrue(career_needs_outside_facts("产品经理现在需要什么能力", "skill_gap"))
+        self.assertTrue(career_needs_outside_facts("产品经理现在需要什么要求", "skill_gap"))
         multiline = parse_search_web_output(
             "以下是联网搜索结果：\n"
             "- 产品经理薪酬观察：一线城市\n产品经理年薪约 30 万"

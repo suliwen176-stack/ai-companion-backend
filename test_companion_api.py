@@ -1401,6 +1401,8 @@ class CompanionApiTests(unittest.TestCase):
         }).json()
         self.assertEqual(intake["status"], "success")
         self.assertEqual(intake["transition"]["to_role"], "企业数字化")
+        self.assertNotIn("search_snippets", intake)
+        self.assertIn("search_sources", intake)
         analyzed = self.client.post("/api/career/analyze", headers=headers, json={
             "question": "我想从财务转去做企业数字化，但不知道从哪开始",
         }).json()

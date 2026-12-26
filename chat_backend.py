@@ -3394,6 +3394,9 @@ def career_intake(req: CareerIntakeIn, request: Request):
     result["status"] = "success"
     result["locale"] = locale
     result["transition"] = saved.get("transition")
+    result["search_sources"] = result.get("search_sources") or []
+    # 摘要只给模型看，不回给页面
+    result.pop("search_snippets", None)
     return result
 
 

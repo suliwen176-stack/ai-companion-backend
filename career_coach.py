@@ -1342,9 +1342,12 @@ def career_needs_outside_facts(question: str, problem_type: str = "") -> bool:
     kind = problem_type or ""
     if kind == "salary":
         return True
-    # 「现在需要什么」只有问到岗位、工作、技能或招聘要求时，才算要查外部事实
-    if re.search(r"现在需要什么|current requirements", text, re.I) and re.search(
-        r"岗位|职位|工作|技能|招聘|role|job|skill|hiring", text, re.I
+    # 「现在需要什么」只有问到岗位、能力、要求或技能时，才算要查外部事实
+    if re.search(r"现在需要什么|需要什么能力|需要什么要求|需要什么技能|current requirements|what skills", text, re.I) and re.search(
+        r"岗位|职位|工作|技能|能力|要求|招聘|role|job|skill|skills|hiring|"
+        r"经理|工程师|专员|总监|顾问|manager|engineer",
+        text,
+        re.I,
     ):
         return True
     return bool(re.search(
