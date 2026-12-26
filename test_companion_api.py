@@ -1203,7 +1203,10 @@ class CompanionApiTests(unittest.TestCase):
         self.assertEqual(set(chat_backend.CHARACTERS), female | male)
         self.assertNotIn("wei", chat_backend.CHARACTERS)
         self.assertNotIn("man", chat_backend.CHARACTERS)
-        female_zh = {"zh-CN-XiaoxiaoNeural", "zh-TW-HsiaoChenNeural", "zh-TW-HsiaoYuNeural"}
+        female_zh = {
+            "zh-CN-XiaoxiaoNeural", "zh-TW-HsiaoChenNeural",
+            "zh-HK-HiuGaaiNeural", "zh-HK-HiuMaanNeural",
+        }
         male_zh = {"zh-CN-YunyangNeural", "zh-TW-YunJheNeural", "zh-CN-YunjianNeural"}
         for char_id, config in chat_backend.CHARACTERS.items():
             self.assertFalse(any(token in config["voice"] for token in blocked), char_id)
@@ -1220,6 +1223,29 @@ class CompanionApiTests(unittest.TestCase):
         self.assertGreaterEqual(int(chat_backend.CHARACTERS["an"]["rate"].rstrip("%")), -4)
         self.assertEqual(chat_backend.CHARACTERS["girl"]["rate"], "-5%")
         self.assertEqual(chat_backend.CHARACTERS["chen"]["rate_en"], "-4%")
+        zh_voices = [config["voice"] for config in chat_backend.CHARACTERS.values()]
+        en_voices = [config["voice_en"] for config in chat_backend.CHARACTERS.values()]
+        self.assertEqual(len(zh_voices), len(set(zh_voices)))
+        self.assertEqual(len(en_voices), len(set(en_voices)))
+        self.assertEqual(chat_backend.CHARACTERS["girl"]["voice"], "zh-CN-XiaoxiaoNeural")
+        self.assertEqual(chat_backend.CHARACTERS["wan"]["voice"], "zh-TW-HsiaoChenNeural")
+        self.assertEqual(chat_backend.CHARACTERS["tong"]["voice"], "zh-HK-HiuGaaiNeural")
+        self.assertEqual(chat_backend.CHARACTERS["tong"]["rate"], "+1%")
+        self.assertEqual(chat_backend.CHARACTERS["chen"]["voice"], "zh-TW-YunJheNeural")
+        self.assertEqual(chat_backend.CHARACTERS["shuang"]["voice"], "zh-HK-HiuMaanNeural")
+        self.assertEqual(chat_backend.CHARACTERS["shuang"]["rate"], "+2%")
+        self.assertEqual(chat_backend.CHARACTERS["an"]["voice"], "zh-CN-YunyangNeural")
+        self.assertNotIn("zh-TW-HsiaoYuNeural", zh_voices)
+        self.assertNotIn("zh-CN-XiaoyiNeural", zh_voices)
+        self.assertNotIn("zh-CN-YunxiaNeural", zh_voices)
+        self.assertEqual(
+            chat_backend.CHARACTERS["tong"]["preview"],
+            "昨天说好的那一小步，做了吗？做了就值得记一笔。",
+        )
+        self.assertEqual(
+            chat_backend.CHARACTERS["shuang"]["preview"],
+            "别给拖延起名字了。说说今天到底卡在哪一步。",
+        )
         self.assertEqual(chat_backend.offered_character_id("wei"), "girl")
         self.assertEqual(chat_backend.offered_character_id("man"), "girl")
 
@@ -1672,7 +1698,10 @@ class CompanionApiTests(unittest.TestCase):
         self.assertIn("situation, action", no_clear["clear"])
 
         def _candidate_review(**kwargs):
-            self.assertIn("Address the reader as you", kwargs["messages"][0]["content"])
+            system = kwargs["messages"][0]["content"]
+            if "Write the next interview practice question" in system:
+                return _reply_raw('{"question":"Walk through the result of that budget check."}')
+            self.assertIn("Address the reader as you", system)
             return _reply_raw(json.dumps({
                 "clear": "The candidate named a situation.",
                 "present": ["situation"],
@@ -1879,6 +1908,8 @@ class CompanionApiTests(unittest.TestCase):
 
         def _chinese_then_english_review(**kwargs):
             system = kwargs["messages"][0]["content"]
+            if "Write the next interview practice question" in system:
+                return _reply_raw('{"question":"What was the result of that compliance review?"}')
             review_calls["n"] += 1
             if review_calls["n"] == 1:
                 return _reply_raw(json.dumps({
@@ -1906,6 +1937,7 @@ class CompanionApiTests(unittest.TestCase):
             }).json()
         self.assertEqual(review_calls["n"], 2)
         self.assertEqual(reviewed["advice_source"], "model")
+        self.assertEqual(reviewed["follow_up_question"], "What was the result of that compliance review?")
         self.assertEqual(
             reviewed["clear"],
             "Present: action.\nMissing: result.\nAnswer again and add the result.",
@@ -2283,6 +2315,11 @@ class CompanionApiTests(unittest.TestCase):
             }])
             self.assertIn("联网搜索", salary["search_note"])
             self.assertEqual(salary["salary_data"], "available")
+            self.assertEqual(salary["salary_figures"], [{
+                "figure": "年薪约 30 万到 45 万",
+                "source_title": "产品经理薪酬观察",
+                "source_url": "https://example.com/pm-salary",
+            }])
             self.assertNotIn("search_snippets", salary)
 
             search_calls.clear()
@@ -2302,6 +2339,7 @@ class CompanionApiTests(unittest.TestCase):
                 }).json()
             self.assertEqual(multiline["search"], "available")
             self.assertEqual(multiline["search_sources"][0]["url"], "https://example.com/pm-salary")
+            self.assertEqual(multiline["salary_figures"][0]["figure"], "年薪约 30 万到 45 万")
             self.assertNotIn("search_snippets", multiline)
 
             search_calls.clear()
@@ -2331,6 +2369,7 @@ class CompanionApiTests(unittest.TestCase):
             self.assertEqual(workplace["search"], "unavailable")
             self.assertEqual(workplace["search_sources"], [])
             self.assertEqual(workplace["salary_data"], "unavailable")
+            self.assertEqual(workplace["salary_figures"], [])
 
             search_calls.clear()
             with patch.object(chat_backend, "search_web", side_effect=_fake_search), \
@@ -2370,6 +2409,7 @@ class CompanionApiTests(unittest.TestCase):
             self.assertEqual(failed["search"], "unavailable")
             self.assertEqual(failed["search_sources"], [])
             self.assertEqual(failed["salary_data"], "unavailable")
+            self.assertEqual(failed["salary_figures"], [])
 
             os.environ.pop("TAVILY_API_KEY", None)
             search_calls.clear()
@@ -2646,6 +2686,123 @@ class CompanionApiTests(unittest.TestCase):
         self.assertTrue(any("先核对已保存的简历" in (item.get("content") or "") for item in memories.get("memories") or []))
         goals = self.client.get("/api/transition", headers=headers).json()
         self.assertTrue(any(item.get("title") == "写出转型第一步" for item in goals.get("goals") or []))
+
+    def test_interview_follow_up_stays_on_named_role(self):
+        registered = self._register(locale="zh-CN")
+        headers = self._auth(registered.json()["token"])
+        calls = {"n": 0}
+
+        def _follow(**kwargs):
+            system = kwargs["messages"][0]["content"]
+            if "审阅这段面试练习回答" in system or "Review this interview" in system:
+                return _reply_raw(json.dumps({
+                    "clear": "回答写了核对动作",
+                    "present": ["动作"],
+                    "missing": ["结果"],
+                    "relevance": "related",
+                    "next_step": "再答一次并补上结果",
+                }, ensure_ascii=False))
+            calls["n"] += 1
+            self.assertIn("产品经理", system)
+            self.assertIn("上一题", system)
+            return _reply_raw('{"question":"针对产品经理，刚才那次需求核对最后结果是什么？"}')
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_follow):
+            first = self.client.post("/api/career/interview", headers=headers, json={
+                "action": "answer",
+                "role": "产品经理",
+                "question": "请用一件真事说明你如何做产品经理的需求核对。",
+                "answer": "我逐项核对了需求。",
+                "index": 0,
+                "locale": "zh-CN",
+            }).json()
+        self.assertEqual(first["advice_source"], "model")
+        self.assertEqual(first["follow_up_question"], "针对产品经理，刚才那次需求核对最后结果是什么？")
+        self.assertIn("不是对面试结果的预测", first["note"])
+        self.assertEqual(calls["n"], 1)
+
+        def _fifth(**kwargs):
+            system = kwargs["messages"][0]["content"]
+            if "写下一道面试练习题" in system or "Write the next interview practice question" in system:
+                raise AssertionError("the fifth answer should not ask for a follow-up")
+            return _reply_raw(json.dumps({
+                "clear": "回答写了结果",
+                "present": ["结果"],
+                "missing": [],
+                "relevance": "related",
+                "next_step": "这一轮练习到这里",
+            }, ensure_ascii=False))
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_fifth):
+            last = self.client.post("/api/career/interview", headers=headers, json={
+                "action": "answer",
+                "role": "产品经理",
+                "question": "针对产品经理，刚才那次需求核对最后结果是什么？",
+                "answer": "材料一次通过。",
+                "index": 4,
+                "locale": "zh-CN",
+            }).json()
+        self.assertEqual(last["advice_source"], "model")
+        self.assertEqual(last["follow_up_question"], "")
+        self.assertTrue(last["clear"])
+
+        def _broken_follow(**kwargs):
+            system = kwargs["messages"][0]["content"]
+            if "审阅这段面试练习回答" in system:
+                return _reply_raw(json.dumps({
+                    "clear": "回答写了核对动作",
+                    "present": ["动作"],
+                    "missing": ["结果"],
+                    "relevance": "related",
+                    "next_step": "再答一次并补上结果",
+                }, ensure_ascii=False))
+            raise RuntimeError("follow-up mocked off")
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_broken_follow):
+            kept = self.client.post("/api/career/interview", headers=headers, json={
+                "action": "answer",
+                "role": "产品经理",
+                "question": "请用一件真事说明你如何做产品经理的需求核对。",
+                "answer": "我逐项核对了需求。",
+                "index": 1,
+                "locale": "zh-CN",
+            }).json()
+        self.assertEqual(kept["advice_source"], "model")
+        self.assertEqual(kept["follow_up_question"], "")
+        self.assertTrue(kept["clear"])
+
+        drift = {"n": 0}
+
+        def _drift_follow(**kwargs):
+            system = kwargs["messages"][0]["content"]
+            if "Review this interview" in system:
+                return _reply_raw(json.dumps({
+                    "clear": "The answer named an action.",
+                    "present": ["action"],
+                    "missing": ["result"],
+                    "relevance": "related",
+                    "next_step": "Answer again and add the result.",
+                }))
+            drift["n"] += 1
+            return _reply_raw('{"question":"Tell me about a tax and finance digital product manager review."}')
+
+        self.client.post("/api/career/documents", headers=headers, json={
+            "kind": "jd", "filename": "jd.txt",
+            "text": "招聘财税数字化产品经理：要求具备产品需求调研。",
+        })
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_drift_follow):
+            english = self.client.post("/api/career/interview", headers=headers, json={
+                "action": "answer",
+                "role": "content marketing manager",
+                "question": "Tell me about a campaign you planned.",
+                "answer": "I planned a campaign.",
+                "index": 2,
+                "locale": "en",
+            }).json()
+        self.assertEqual(english["advice_source"], "model")
+        self.assertEqual(english["follow_up_question"], "")
+        self.assertEqual(drift["n"], 2)
+        self.assertTrue(english["clear"])
 
     def test_dashscope_base_stays_beijing_until_configured(self):
         previous = os.environ.pop("DASHSCOPE_HTTP_BASE", None)

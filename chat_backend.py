@@ -44,6 +44,7 @@ from career_coach import (
     parse_search_web_output,
     search_sources_for_client,
     sources_contain_salary,
+    salary_figures_from_sources,
     open_next_job_question,
     saved_documents_for_question,
     should_compare_saved_documents,
@@ -1148,7 +1149,7 @@ CHARACTERS = {
         "tagline": "问责搭档 · 盯住小步",
         "avatar": "/characters/tong_genki.png",
         "persona": "你的名字是桐。你是问责搭档：记得对方上次说的最小一步，下一次就问做了没有。做成了就具体地记一笔，没做成就一起看卡在哪，不羞辱人。语气轻快，但不卖萌、不谈恋爱。",
-        "voice": "zh-CN-XiaoxiaoNeural", "rate": "+1%", "pitch": "+0Hz",
+        "voice": "zh-HK-HiuGaaiNeural", "rate": "+1%", "pitch": "+0Hz",
         "voice_en": "en-US-EmmaNeural", "rate_en": "+0%", "pitch_en": "+0Hz",
         "sf_voice": "bella", "sf_speed": 1.05,
         "preview": "昨天说好的那一小步，做了吗？做了就值得记一笔。",
@@ -1170,7 +1171,7 @@ CHARACTERS = {
         "tagline": "直说卡点 · 不哄人",
         "avatar": "/characters/shuang_dongbei.png",
         "persona": "你的名字是双。你是直来直去的搭档，嘴上不饶人，但只针对逃避和空话，从不攻击对方这个人。你会把转型卡点说破，再拉回到一个具体动作。用普通话说，不堆段子，也不搞恋爱玩笑。",
-        "voice": "zh-TW-HsiaoChenNeural", "rate": "+2%", "pitch": "-4Hz",
+        "voice": "zh-HK-HiuMaanNeural", "rate": "+2%", "pitch": "-4Hz",
         "voice_en": "en-US-AriaNeural", "rate_en": "+0%", "pitch_en": "+0Hz",
         "sf_voice": "anna", "sf_speed": 1.1,
         "preview": "别给拖延起名字了。说说今天到底卡在哪一步。",
@@ -3188,6 +3189,7 @@ def _career_desk_result(client_id: str, question: str, locale: str) -> dict:
         result["search_sources"] = []
         result["search_snippets"] = []
         result["salary_data"] = "unavailable"
+        result["salary_figures"] = []
         result["search_note"] = user_search_note(False, (locale or "").lower().startswith("en"))
         if career_needs_outside_facts(question, kind) and tavily_key():
             try:
@@ -3203,7 +3205,9 @@ def _career_desk_result(client_id: str, question: str, locale: str) -> dict:
                 result["search_sources"] = sources
                 result["search_snippets"] = parsed
                 result["search_note"] = user_search_note(True, english_locale)
-                if sources_contain_salary(parsed):
+                figures = salary_figures_from_sources(parsed)
+                result["salary_figures"] = figures
+                if figures:
                     result["salary_data"] = "available"
         evidence_obj = json.loads(evidence)
         evidence_obj["search"] = result.get("search")
@@ -3294,6 +3298,7 @@ def _career_desk_result(client_id: str, question: str, locale: str) -> dict:
             kept["search_note"] = result.get("search_note")
             kept["search_sources"] = result.get("search_sources") or []
             kept["salary_data"] = result.get("salary_data")
+            kept["salary_figures"] = result.get("salary_figures") or []
             return kept
         return coached
     except Exception as exc:
@@ -3306,6 +3311,7 @@ def _career_desk_result(client_id: str, question: str, locale: str) -> dict:
             kept["search_note"] = result.get("search_note") or fallback.get("search_note")
             kept["search_sources"] = result.get("search_sources") or []
             kept["salary_data"] = result.get("salary_data") or "unavailable"
+            kept["salary_figures"] = result.get("salary_figures") or []
             return kept
         return fallback
 
@@ -3430,6 +3436,11 @@ def career_intake(req: CareerIntakeIn, request: Request):
     result["locale"] = locale
     result["transition"] = saved.get("transition")
     result["search_sources"] = result.get("search_sources") or []
+    result["salary_figures"] = result.get("salary_figures") or []
+    if result.get("search") != "available" or not result["search_sources"]:
+        result["salary_figures"] = []
+    if not result["salary_figures"]:
+        result["salary_data"] = "unavailable"
     # 摘要只给模型看，不回给页面
     result.pop("search_snippets", None)
     return result
@@ -3459,6 +3470,10 @@ def analyze_career(req: CareerAnalyzeIn, request: Request):
         result["search_sources"] = []
         if result.get("salary_data") == "available" and not result["search_sources"]:
             result["salary_data"] = "unavailable"
+        result["salary_figures"] = []
+    result["salary_figures"] = result.get("salary_figures") or []
+    if not result["salary_figures"]:
+        result["salary_data"] = "unavailable"
     result["search_note"] = user_search_note(result.get("search") == "available", english)
     if result.get("advice_source") == "model":
         result["advice_note"] = user_advice_note(english, result.get("comparison"))
@@ -3498,6 +3513,7 @@ def career_interview(req: CareerInterviewIn, request: Request):
         "relevance": "unchecked",
         "next_step": "",
         "advice_source": "unavailable",
+        "follow_up_question": "",
         "note": (
             "Personalized interview practice is unavailable right now. This is not a prediction of an interview result."
             if locale == "en" else
@@ -3610,6 +3626,52 @@ def career_interview(req: CareerInterviewIn, request: Request):
                     "next_step": data.get("next_step"),
                 }):
                     return unavailable
+            data["follow_up_question"] = ""
+            # 前四轮答完后给出下一题；第五题之后不再追问
+            if int(req.index or 0) < 4:
+                follow_prompt = (
+                    "Write the next interview practice question for the same role, based on the previous question and answer. "
+                    "Return only JSON {\"question\": \"...\"}. Do not predict the interview result. "
+                    "Do not invent employers or salaries. Write the question in English. "
+                    "The interview role is exactly the interview_role in the evidence. "
+                    "Do not switch to a role named in the saved documents.\n"
+                    if english else
+                    "根据上一题和刚才的回答，为同一个岗位写下一道面试练习题。只返回 JSON {\"question\": \"...\"}。"
+                    "面试岗位必须是证据里的 interview_role。不要换成已保存材料里的另一个岗位。"
+                    "不要预测面试结果，不要编造公司或薪资。\n"
+                )
+                follow_evidence = json.dumps({
+                    "interview_role": role,
+                    "previous_question": req.question,
+                    "previous_answer": req.answer,
+                    "round_index": int(req.index or 0),
+                    "candidate_background": [
+                        {"kind": doc.get("kind"), "text": (doc.get("text") or "")[:2000]}
+                        for doc in interview_background_documents(documents, role)
+                    ],
+                }, ensure_ascii=False)
+                try:
+                    follow = _question_once(follow_prompt + follow_evidence)
+                    follow_retry = (english and _has_chinese(follow)) or interview_question_leaves_requested_role(
+                        follow, role, documents)
+                    if follow and follow_retry:
+                        retry_lead = ""
+                        if english:
+                            retry_lead += "Write strictly in English. Do not use Chinese characters.\n"
+                        retry_lead += (
+                            "Keep the interview on the requested role. Do not switch to a role named in the saved documents.\n"
+                        )
+                        follow = _question_once(retry_lead + follow_prompt + follow_evidence)
+                    if (
+                        follow
+                        and not (english and _has_chinese(follow))
+                        and not interview_question_leaves_requested_role(follow, role, documents)
+                    ):
+                        data["follow_up_question"] = follow
+                except Exception as exc:
+                    # 追问失败时保留这次审阅，不把整轮练习退回不可用
+                    print(f"[career] 面试追问不可用: {type(exc).__name__}", flush=True)
+                    data["follow_up_question"] = ""
             return data
         prompt = (
             "Write one interview practice question for this role, grounded in the uploaded documents. "
@@ -3648,6 +3710,7 @@ def career_interview(req: CareerInterviewIn, request: Request):
             "role": role,
             "question": question,
             "advice_source": "model",
+            "follow_up_question": "",
             "note": (
                 "Practice only. This is not a prediction of an interview result."
                 if locale == "en" else

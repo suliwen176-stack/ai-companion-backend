@@ -367,6 +367,17 @@ class CareerCoachTests(unittest.TestCase):
         )
         self.assertEqual(parsed[0]["url"], "https://example.com/pm-salary")
         self.assertTrue(sources_contain_salary(parsed))
+        from career_coach import salary_figures_from_sources
+        self.assertEqual(salary_figures_from_sources(parsed), [{
+            "figure": "年薪约 30 万",
+            "source_title": "产品经理薪酬观察",
+            "source_url": "https://example.com/pm-salary",
+        }])
+        self.assertEqual(salary_figures_from_sources([{
+            "title": "岗位说明",
+            "url": "https://example.com/role",
+            "snippet": "需要产品需求调研和跨部门沟通",
+        }]), [])
         self.assertEqual(parse_search_web_output("搜索失败：Timeout"), [])
         self.assertEqual(
             [doc["kind"] for doc in interview_background_documents(finance_docs, "content marketing manager")],

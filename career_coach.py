@@ -881,6 +881,7 @@ def build_career_result(question: str, profile=None, goals=None, checkins=None,
         "search_note": search_note,
         "search_sources": [],
         "salary_data": "unavailable",
+        "salary_figures": [],
         "taxonomy_source": taxonomy_citation(locale),
         "advice_source": "unavailable",
         "advice_note": (
@@ -1473,12 +1474,39 @@ def search_sources_for_client(parsed: list) -> list:
     return sources
 
 
+_SALARY_FIGURE = re.compile(
+    r"(?:(?:年薪|月薪|薪资|工资|薪酬|salary|compensation|pay)\s*(?:约|大约|around|about)?\s*)?"
+    r"\d+(?:\.\d+)?\s*(?:万|元|k|K|千|USD|CNY|美元|人民币)"
+    r"(?:\s*(?:到|至|-|–|—|~)\s*\d+(?:\.\d+)?\s*(?:万|元|k|K|千|USD|CNY|美元|人民币)?)?",
+    re.I,
+)
+
+
+def salary_figures_from_sources(parsed: list) -> list:
+    """从这次返回的搜索摘要里原样抄出薪资文字，不改写成新数字。"""
+    found = []
+    seen = set()
+    for item in parsed or []:
+        snippet = item.get("snippet") or ""
+        title = (item.get("title") or "").strip()
+        url = (item.get("url") or "").strip()
+        for match in _SALARY_FIGURE.finditer(snippet):
+            figure = match.group(0).strip()
+            key = (figure, url)
+            if not figure or key in seen:
+                continue
+            seen.add(key)
+            found.append({
+                "figure": figure,
+                "source_title": title,
+                "source_url": url,
+            })
+    return found
+
+
 def sources_contain_salary(parsed: list) -> bool:
     """只有返回的来源摘要里真有薪资数字时，才算有薪资来源。"""
-    blob = " ".join(
-        f"{item.get('title') or ''} {item.get('snippet') or ''}" for item in (parsed or [])
-    )
-    return bool(re.search(r"\d+(?:\.\d+)?\s*(?:万|元|k|K|千|USD|CNY|美元|人民币)", blob))
+    return bool(salary_figures_from_sources(parsed))
 
 
 def user_search_note(search_available: bool, english: bool) -> str:
