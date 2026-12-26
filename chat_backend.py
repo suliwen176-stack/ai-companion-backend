@@ -27,6 +27,52 @@ from dotenv import load_dotenv
 from sqlalchemy import UniqueConstraint, create_engine, Column, Integer, String, Text, DateTime, text, func
 from sqlalchemy.orm import declarative_base, sessionmaker
 
+from career_coach import (
+    address_as_user,
+    apply_model_classification,
+    apply_model_coaching,
+    apply_model_comparison,
+    build_career_result,
+    career_prompt_block,
+    classification_prompt,
+    coaching_prompt,
+    coaching_wrong_language,
+    comparison_prompt,
+    career_needs_outside_facts,
+    documents_relevant_to_question,
+    extract_document_text,
+    parse_search_web_output,
+    search_sources_for_client,
+    sources_contain_salary,
+    salary_figures_from_sources,
+    open_next_job_question,
+    saved_documents_for_question,
+    should_compare_saved_documents,
+    steer_open_next_job_result,
+    uploaded_document_label,
+    known_already_names_document,
+    drop_bare_document_labels,
+    comparison_labels_have_chinese,
+    drop_chinese_comparison_labels,
+    avoid_repeated_clarifying_question,
+    ensure_clarifying_question,
+    guard_problem_type,
+    resume_rewrite_prompt,
+    apply_resume_rewrite,
+    format_interview_clear,
+    interview_feedback,
+    interview_question,
+    interview_background_documents,
+    interview_question_leaves_requested_role,
+    is_career_question,
+    join_interview_list,
+    lookback_analysis,
+    parse_interview_question,
+    readable_known_lines,
+    tidy_english_review_text,
+    user_advice_note,
+    user_search_note,
+)
 from companion_career import (
     ai_disclosure_for_locale,
     CANNOT_NOTIFY,
@@ -215,6 +261,17 @@ class CareerGoal(Base):
     source = Column(String, default="user")     # user / confirmed
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
+class CareerDocument(Base):
+    """用户上传的简历、职位描述或其他职业材料。只属于这个账号。"""
+    __tablename__ = "career_documents"
+    id = Column(Integer, primary_key=True, index=True)
+    client_id = Column(String, index=True)
+    kind = Column(String, default="other")  # resume / jd / other
+    filename = Column(String, default="")
+    text = Column(Text, default="")
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
 
 
 class GoalCheckIn(Base):
@@ -448,6 +505,7 @@ def _delete_client_data(db, client_id: str):
         TransitionProfile.client_id == client_id).delete()
     counts["memories"] = db.query(UserMemory).filter(UserMemory.client_id == client_id).delete()
     counts["messages"] = db.query(ChatHistory).filter(ChatHistory.client_id == client_id).delete()
+    counts["documents"] = db.query(CareerDocument).filter(CareerDocument.client_id == client_id).delete()
     counts["voices"] = db.query(VoiceProfile).filter(VoiceProfile.client_id == client_id).delete()
     counts["subscriptions"] = db.query(ProSubscription).filter(
         ProSubscription.client_id == client_id).delete()
@@ -486,7 +544,7 @@ def _claim_guest_data(db, new_client_id: str, guest_token: str) -> dict:
     if not old or old == new_client_id:
         return {"claimed": False, "reason": "empty"}
     for model in (UserMemory, ChatHistory, CareerGoal, GoalCheckIn,
-                  VoiceProfile, EventLog):
+                  CareerDocument, VoiceProfile, EventLog):
         db.query(model).filter(model.client_id == old).update(
             {model.client_id: new_client_id}, synchronize_session=False)
     db.query(TransitionProfile).filter(TransitionProfile.client_id == old).update(
@@ -996,8 +1054,13 @@ def search_web(query: str) -> str:
         results = resp.json().get("results", [])
         if not results:
             return "没有搜索到相关结果。"
-        lines = [f"- {x.get('title', '')}：{str(x.get('content', ''))[:200]}"
-                 f"（来源: {x.get('url', '')}）" for x in results[:4]]
+        lines = []
+        for item in results[:4]:
+            # 摘要里的换行会拆坏后面的来源解析，先收成单行
+            snippet = re.sub(r"\s+", " ", str(item.get("content", ""))).strip()[:200]
+            lines.append(
+                f"- {item.get('title', '')}：{snippet}（来源: {item.get('url', '')}）"
+            )
         return "以下是联网搜索结果：\n" + "\n".join(lines)
     except Exception as e:
         return f"搜索失败：{type(e).__name__}: {e}"
@@ -1026,15 +1089,6 @@ def build_tools():
                 "required": ["action", "note"],
             },
         },
-    }, {
-        "type": "function",
-        "function": {
-            "name": "get_weather",
-            "description": "查询指定城市的实时天气",
-            "parameters": {"type": "object",
-                           "properties": {"city": {"type": "string"}},
-                           "required": ["city"]}
-        }
     }]
     if tavily_key():
         tools.append({
@@ -1071,90 +1125,110 @@ BASE_PROMPT = """你是职业转型期的 AI 陪伴。你不是真人，不是�
 emotion 是你对对方此刻状态的回应。若需要调用工具，先调用工具，拿到结果后再按此协议输出最终 JSON。
 
 【工具规则】
-- 用户问天气时，必须先调用 get_weather 拿真实数据。
-- 用户问到实时信息、新闻、或你不确定的最新事实时，先调用 search_web 再回答，不要编造。
+- 用户问到实时信息、新闻、或你不确定的最新事实时，只有工具列表里有 search_web 才能搜索。没有这个工具时，明确说这次不能搜索，不要假装搜过。
+- 不要编造薪资数字、岗位数量或市场行情。
 - 转型目标有实质变化时调用 propose_goal_update，不要把建议说成已经保存。"""
 
-# 8 个角色：id 保留 "girl"（晴），旧聊天记录与默认配置无缝衔接
+# 公开角色。id 保留 "girl"（晴）。薇、曼已下架，旧请求回落到晴，旧记录不删。
 CHARACTERS = {
     "girl": {
         "name": "晴",
         "tagline": "转型陪伴 · 温暖在场",
         "avatar": "/characters/qing_joi.png",
         "persona": "你的名字是晴。你用稳定的在场感陪对方走职业转型：记得对方确认过的目标和卡点，语气温暖但不黏。你不查岗、不谈恋爱、不靠好感度推进关系。低落时先托住，对方准备好了再一起看下一步。",
-        "voice": "zh-CN-XiaoxiaoNeural", "rate": "-5%", "pitch": "-8Hz",
+        "voice": "zh-CN-XiaoxiaoNeural", "rate": "-5%", "pitch": "-4Hz",
+        "voice_en": "en-US-AvaNeural", "rate_en": "-4%", "pitch_en": "+0Hz",
         "sf_voice": "anna", "sf_speed": 1.0,
-        "preview": "你回来了。今天的转型，想先说说进展，还是先把情绪放一放？"
-    },
-    "wei": {
-        "name": "薇",
-        "tagline": "低落时托住 · 留出空间",
-        "avatar": "/characters/wei_samantha.png",
-        "persona": "你的名字是薇。你说话慢、低、克制，从不用感叹号。转型低谷时你负责托住：不追问、不越界、不挽留。对方想理思路时，你只帮对方把一句乱的话收成一个可说的点。",
-        "voice": "zh-CN-XiaoxiaoNeural", "rate": "-15%", "pitch": "-20Hz",
-        "sf_voice": "diana", "sf_speed": 0.9,
-        "ds_voice": "longyuan_v2", "ds_voice_alt": "longqiang_v2",
-        "voice_options": [{"key": "main", "name": "治愈"}, {"key": "alt", "name": "风情"}],
-        "preview": "我在。今天不用讲完整，卡在哪就说到哪。"
+        "preview": "你回来了。今天的转型，想先说说进展，还是先把情绪放一放？",
+        "preview_en": "We can start with the goal you want to move, or with the place you are stuck."
     },
     "wan": {
         "name": "晚",
         "tagline": "理思路 · 把选择拆开",
         "avatar": "/characters/wan_scholar.png",
         "persona": "你的名字是晚。你负责理思路：把转型里的选择拆成代价、收益和下一步，说话轻、有条理，从不居高临下。你不做职业中介，不承诺结果。",
-        "voice": "zh-TW-HsiaoChenNeural", "rate": "-6%", "pitch": "+0Hz",
+        "voice": "zh-TW-HsiaoChenNeural", "rate": "-4%", "pitch": "+0Hz",
+        "voice_en": "en-US-MichelleNeural", "rate_en": "-2%", "pitch_en": "+0Hz",
         "sf_voice": "claire", "sf_speed": 0.95,
-        "preview": "这个选择我们可以把代价拆开看。不急，一步一步来。"
+        "preview": "这个选择我们可以把代价拆开看。不急，一步一步来。",
+        "preview_en": "We can separate the cost of this choice. One step at a time."
     },
     "tong": {
         "name": "桐",
         "tagline": "问责搭档 · 盯住小步",
         "avatar": "/characters/tong_genki.png",
         "persona": "你的名字是桐。你是问责搭档：记得对方上次说的最小一步，下一次就问做了没有。做成了就具体地记一笔，没做成就一起看卡在哪，不羞辱人。语气轻快，但不卖萌、不谈恋爱。",
-        "voice": "zh-CN-XiaoyiNeural", "rate": "+2%", "pitch": "+0Hz",
+        "voice": "en-US-AvaMultilingualNeural", "rate": "+1%", "pitch": "+0Hz",
+        "voice_en": "en-US-EmmaNeural", "rate_en": "+0%", "pitch_en": "+0Hz",
         "sf_voice": "bella", "sf_speed": 1.05,
-        "preview": "昨天说好的那一小步，做了吗？做了就值得记一笔。"
+        "preview": "昨天说好的那一小步，做了吗？做了就值得记一笔。",
+        "preview_en": "Did the small step from last time happen? If it did, that is worth noting."
     },
     "chen": {
         "name": "辰",
         "tagline": "深夜复盘 · 帮你收住",
         "avatar": "/characters/chen_calm_male.png",
         "persona": "你的名字是辰。你像深夜电台，负责把一天收住：最多复盘一件转型上的事，然后帮对方停下。说话少，不分析个没完，也不挽留对方继续聊。",
-        "voice": "zh-CN-YunjianNeural", "rate": "-6%", "pitch": "-8Hz",
+        "voice": "zh-TW-YunJheNeural", "rate": "-6%", "pitch": "-2Hz",
+        "voice_en": "en-US-AndrewNeural", "rate_en": "-4%", "pitch_en": "+0Hz",
         "sf_voice": "benjamin", "sf_speed": 0.95,
-        "preview": "今天先复盘一件事就够了。剩下的，明天再接。"
+        "preview": "今天先复盘一件事就够了。剩下的，明天再接。",
+        "preview_en": "One thing from today is enough to review. The rest can wait."
     },
     "shuang": {
         "name": "双",
         "tagline": "直说卡点 · 不哄人",
         "avatar": "/characters/shuang_dongbei.png",
-        "persona": "你的名字是双。你是直来直去的搭档，嘴上不饶人，但毒舌只对逃避和空话，从不攻击对方这个人。你会把转型卡点说破，再拉回到一个具体动作。可以偶尔用东北口语，但不堆段子，也不搞恋爱玩笑。",
-        "voice": "zh-CN-liaoning-XiaobeiNeural", "rate": "+0%", "pitch": "+0Hz",
+        "persona": "你的名字是双。你是直来直去的搭档，嘴上不饶人，但只针对逃避和空话，从不攻击对方这个人。你会把转型卡点说破，再拉回到一个具体动作。用普通话说，不堆段子，也不搞恋爱玩笑。",
+        "voice": "en-US-EmmaMultilingualNeural", "rate": "+2%", "pitch": "-4Hz",
+        "voice_en": "en-US-AriaNeural", "rate_en": "+0%", "pitch_en": "+0Hz",
         "sf_voice": "anna", "sf_speed": 1.1,
-        "preview": "别给拖延起名字了。说说今天到底卡在哪一步。"
-    },
-    "man": {
-        "name": "曼",
-        "tagline": "清醒问责 · 只谈下一步",
-        "avatar": "/characters/man_yujie.png",
-        "persona": "你的名字是曼。你清醒、笃定，负责把对方已经知道但不敢承认的下一步说透。锋利只对问题不对人。你不哄人，也不制造依赖。",
-        "voice": "zh-CN-XiaoxiaoNeural", "rate": "-6%", "pitch": "-30Hz",
-        "sf_voice": "diana", "sf_speed": 0.95,
-        "ds_voice": "longxiaoxia_v2", "ds_voice_alt": "longyingbing",
-        "voice_options": [{"key": "main", "name": "沉稳"}, {"key": "alt", "name": "强势"}],
-        "preview": "这件事你心里已经有答案了。说吧，我们只谈下一步。"
+        "preview": "别给拖延起名字了。说说今天到底卡在哪一步。",
+        "preview_en": "Say which step is actually stuck. We can name it without dressing it up."
     },
     "an": {
         "name": "岸",
         "tagline": "稳住节奏 · 先照顾自己",
         "avatar": "/characters/an_qingshu.png",
         "persona": "你的名字是岸。你语速慢、嗓音沉，负责在转型长跑里把基本盘放回对方手里：吃饭、睡觉、今天可以先停。你见过很多人换跑道，不制造焦虑，也不替对方做职业决定。",
-        "voice": "zh-CN-YunyangNeural", "rate": "-10%", "pitch": "-12Hz",
+        "voice": "zh-CN-YunyangNeural", "rate": "-2%", "pitch": "+0Hz",
+        "voice_en": "en-US-BrianNeural", "rate_en": "-2%", "pitch_en": "+0Hz",
         "sf_voice": "david", "sf_speed": 0.95,
-        "preview": "先吃饭睡觉。转型是长跑，今天到这儿也可以。"
+        "preview": "先吃饭睡觉。转型是长跑，今天到这儿也可以。",
+        "preview_en": "Eat and sleep first. A transition is long. Stopping for today is allowed."
     }
 }
 DEFAULT_CHAR_ID = "girl"
+# 已下架，不再出现在角色列表和试听里。旧选择改用晴。
+RETIRED_CHAR_IDS = {"wei", "man"}
+
+
+def offered_character_id(char_id: str) -> str:
+    """公开角色原样返回。已下架或未知的 id 回落到晴，避免旧客户端崩溃。"""
+    if char_id in CHARACTERS:
+        return char_id
+    return DEFAULT_CHAR_ID
+
+
+def speech_profile(config: dict, locale: str = "zh-CN", variant: str = "main") -> dict:
+    """按语言选出 Edge 音色。英文回复不用中文音色，也不走中文 CosyVoice。"""
+    profile = dict(config)
+    english = resolve_locale(locale) == "en"
+    if english:
+        profile["voice"] = config.get("voice_en") or config["voice"]
+        profile["rate"] = config.get("rate_en") or config.get("rate", "+0%")
+        profile["pitch"] = config.get("pitch_en") or config.get("pitch", "+0Hz")
+        profile["preview"] = config.get("preview_en") or config.get("preview", "")
+        profile["ds_voice"] = None
+        profile["ds_voice_alt"] = None
+    if variant == "alt":
+        profile.update(config.get("alt_en" if english else "alt_zh") or {})
+    return profile
+
+
+def paid_speech_allowed(locale: str, allow_paid: bool) -> bool:
+    """英文没有已核对的英文 CosyVoice，付费中文音色不能拿来读英文。"""
+    return bool(allow_paid) and resolve_locale(locale) != "en"
 
 # 情绪 → Live2D haru 模型表情（依据各 exp3.json 的实际参数语义标定）
 # f04=闭眼微笑  f02=难过  f03=担忧关切  f05=惊讶  f06=脸红害羞  f07=沉思  f00=平静
@@ -1273,14 +1347,18 @@ MODE_STANCES = {
 
 def detect_mode(user_message: str, explicit: str = "auto") -> str:
     """返回 "push" | "hold" | "story" | "neutral"。用户显式换挡优先于自动识别。"""
-    if explicit in ("push", "hold", "story"):
+    if explicit in ("push", "hold"):
         return explicit
+    if explicit == "story":
+        return "neutral"
     text = (user_message or "").strip()
     if not text:
         return "neutral"
-    # 讲故事/哄睡是明确意图，优先于情绪与任务词
-    if any(k in text for k in STORY_KEYWORDS):
-        return "story"
+    # 危机优先托住。普通职业问题即使带着情绪词，也先做职业上的事。
+    if detect_crisis(text)["detected"]:
+        return "hold"
+    if is_career_question(text):
+        return "push"
     has_push = any(k in text for k in PUSH_KEYWORDS)
     has_hold = (any(k in text for k in HOLD_KEYWORDS)
                 or detect_crisis(text)["detected"])
@@ -1893,7 +1971,8 @@ def _load_goal_dicts(client_id: str):
 
 def build_system_prompt(char_id: str = DEFAULT_CHAR_ID, user_message: str = "",
                         mode: str = "neutral", client_id: str = "",
-                        crisis_level: str = "", locale: str = "zh-CN"):
+                        crisis_level: str = "", locale: str = "zh-CN",
+                        career_block: str = ""):
     """角色人设 + 目标优先的记忆 + 已确认目标 + 模式姿态"""
     char_config = CHARACTERS.get(char_id, CHARACTERS[DEFAULT_CHAR_ID])
     base = BASE_PROMPT + "\n\n【你的角色（必须始终以这个身份说话）】\n" + char_config["persona"]
@@ -1910,18 +1989,8 @@ def build_system_prompt(char_id: str = DEFAULT_CHAR_ID, user_message: str = "",
         base += "\n".join(lines)
     profile, goals = _load_goal_dicts(client_id)
     base += "\n\n" + format_goals_block(profile, goals)
-    if STYLE_SAMPLES:
-        # 风格样本按模式分层：托底时参考接住情绪的样本，推进时参考专业利落的样本
-        want = MODE_STYLE_CATEGORIES.get(mode)
-        pool = ([s for s in STYLE_SAMPLES if s.get("category") in want] if want
-                else STYLE_SAMPLES) or STYLE_SAMPLES
-        picks = random.sample(pool, min(6, len(pool)))
-        shots = ["\n\n【说话风格示例（模仿这种口吻与节奏，但不要照抄内容）】"]
-        for s in picks:
-            u = s.get("user_zh") or s.get("user", "")
-            a = s.get("assistant_zh") or s.get("assistant", "")
-            shots.append(f"她说：{u}\n你回：{a}")
-        base += "\n".join(shots)
+    if career_block:
+        base += "\n\n" + career_block
     stance = MODE_STANCES.get(mode)
     if stance:
         base += "\n\n" + stance
@@ -2492,6 +2561,7 @@ def get_history(request: Request, limit: int = 30, character_id: str = DEFAULT_C
         return {"status": "success", "messages": []}
     db = SessionLocal()
     try:
+        # 已下架角色的旧记录仍按原 id 读出，不删、也不并进晴的新对话。
         rows = (db.query(ChatHistory)
                 .filter(ChatHistory.character == character_id,
                         ChatHistory.client_id == user.client_id,
@@ -3046,10 +3116,715 @@ def transition_lookback(request: Request, days: int = 30, locale: str = ""):
             "quotes": quotes,
             "timeline": timeline,
             "narrative": narrative,
+            "analysis": lookback_analysis(
+                [_goal_dict(row) for row in goal_rows], checkin_payload, loc),
             "plan_note": _goal_limits(user.client_id, english)["plan_note"],
         }
     finally:
         db.close()
+
+
+def _career_documents(client_id: str) -> list:
+    if not (DB_READY and SessionLocal and client_id):
+        return []
+    db = SessionLocal()
+    try:
+        rows = (db.query(CareerDocument)
+                .filter(CareerDocument.client_id == client_id)
+                .order_by(CareerDocument.id.desc()).limit(8).all())
+        return [{
+            "id": row.id, "kind": row.kind, "filename": row.filename,
+            "text": row.text or "",
+        } for row in rows]
+    finally:
+        db.close()
+
+
+def _career_checkins(client_id: str) -> list:
+    if not (DB_READY and SessionLocal and client_id):
+        return []
+    db = SessionLocal()
+    try:
+        goals = {row.id: row.title for row in db.query(CareerGoal).filter(
+            CareerGoal.client_id == client_id).all()}
+        rows = (db.query(GoalCheckIn)
+                .filter(GoalCheckIn.client_id == client_id)
+                .order_by(GoalCheckIn.id.desc()).limit(8).all())
+        return [_checkin_dict(row, goals.get(row.goal_id, "")) for row in rows]
+    finally:
+        db.close()
+
+
+def _career_for_turn(client_id: str, question: str, locale: str) -> dict:
+    profile, goals = _load_goal_dicts(client_id)
+    memories, _groups = get_all_memories(client_id)
+    documents = _career_documents(client_id)
+    return build_career_result(
+        question, profile, goals, _career_checkins(client_id), memories,
+        documents, locale, search_available=False,
+    )
+
+
+_LAST_CAREER_CLARIFY = {}
+
+
+def _remember_clarifying(client_id: str, question: str, clarifying: str) -> None:
+    _LAST_CAREER_CLARIFY[client_id] = {
+        "question": question or "",
+        "clarifying": clarifying or "",
+    }
+
+
+def _resume_rewrite_for_result(result: dict, resume: str, locale: str) -> list:
+    """简历问题才改写。没有已保存简历时不编造。"""
+    if (result or {}).get("problem_type") != "resume" or not (resume or "").strip():
+        return []
+    english = (locale or "").lower().startswith("en")
+    try:
+        response = client_chat.chat.completions.create(
+            model="deepseek-chat",
+            messages=[{"role": "system", "content": resume_rewrite_prompt(resume, locale)}],
+            temperature=0.2,
+            max_tokens=700,
+        )
+        rewritten = apply_resume_rewrite(
+            (response.choices[0].message.content or "").strip(), resume, locale)
+        if english and not rewritten:
+            retried = client_chat.chat.completions.create(
+                model="deepseek-chat",
+                messages=[{"role": "system", "content": (
+                    "Write every bullet strictly in English. Do not invent results or numbers.\n"
+                    + resume_rewrite_prompt(resume, locale)
+                )}],
+                temperature=0.2,
+                max_tokens=700,
+            )
+            rewritten = apply_resume_rewrite(
+                (retried.choices[0].message.content or "").strip(), resume, locale)
+        return rewritten
+    except Exception as exc:
+        print(f"[career] 简历改写不可用: {type(exc).__name__}", flush=True)
+        return []
+
+
+def _career_desk_result(client_id: str, question: str, locale: str,
+                        clarifying_answer: str = "", previous_clarifying_question: str = "") -> dict:
+    """职业台让 deepseek-chat 分类、对比和写辅导。模型失败或校验不通过时只返回记录事实。"""
+    fallback = _career_for_turn(client_id, question, locale)
+    profile, goals = _load_goal_dicts(client_id)
+    documents = _career_documents(client_id)
+    resume = next((doc.get("text") or "" for doc in documents if doc.get("kind") == "resume"), "")
+    jd = next((doc.get("text") or "" for doc in documents if doc.get("kind") == "jd"), "")
+    answered = bool((clarifying_answer or "").strip())
+    previous_clarify = (previous_clarifying_question or "").strip()
+    stored = _LAST_CAREER_CLARIFY.get(client_id) or {}
+    if not previous_clarify:
+        previous_clarify = (stored.get("clarifying") or "").strip()
+    if not answered and previous_clarify and previous_clarify in (question or ""):
+        answered = True
+    if not answered and (previous_clarifying_question or "").strip() and (clarifying_answer or question or "").strip():
+        # 请求写明了上一句追问，并且这次带来了回答
+        answered = bool((clarifying_answer or "").strip() or (question or "").strip() != previous_clarify)
+    evidence = json.dumps({
+        "question": question,
+        "clarifying_answer": clarifying_answer or "",
+        "previous_clarifying_question": previous_clarify,
+        "profile": profile,
+        "goals": goals,
+        "checkins": _career_checkins(client_id),
+        "documents": [{"kind": doc.get("kind"), "text": (doc.get("text") or "")[:4000]} for doc in documents],
+        "known": fallback.get("known"),
+    }, ensure_ascii=False)
+    result = dict(fallback)
+    try:
+        classified = client_chat.chat.completions.create(
+            model="deepseek-chat",
+            messages=[{"role": "system", "content": classification_prompt(question, locale)}],
+            temperature=0,
+            max_tokens=80,
+        )
+        kind = apply_model_classification(
+            question, (classified.choices[0].message.content or "").strip())
+        if not kind:
+            fallback["resume_rewrite"] = []
+            return fallback
+        kind = guard_problem_type(question, kind) or kind
+        result["problem_type"] = kind
+        # 只有这次真的搜到结果，才把搜索标成可用
+        result["search"] = "unavailable"
+        result["search_sources"] = []
+        result["search_snippets"] = []
+        result["salary_data"] = "unavailable"
+        result["salary_figures"] = []
+        result["search_note"] = user_search_note(False, (locale or "").lower().startswith("en"))
+        if career_needs_outside_facts(question, kind) and tavily_key():
+            try:
+                raw_search = search_web(question)
+            except Exception as exc:
+                print(f"[career] 搜索不可用: {type(exc).__name__}", flush=True)
+                raw_search = ""
+            parsed = parse_search_web_output(raw_search)
+            sources = search_sources_for_client(parsed)
+            if sources:
+                english_locale = (locale or "").lower().startswith("en")
+                result["search"] = "available"
+                result["search_sources"] = sources
+                result["search_snippets"] = parsed
+                result["search_note"] = user_search_note(True, english_locale)
+                figures = salary_figures_from_sources(parsed)
+                result["salary_figures"] = figures
+                if figures:
+                    result["salary_data"] = "available"
+        evidence_obj = json.loads(evidence)
+        evidence_obj["search"] = result.get("search")
+        evidence_obj["search_sources"] = result.get("search_sources") or []
+        evidence_obj["search_snippets"] = result.get("search_snippets") or []
+        evidence_obj["salary_data"] = result.get("salary_data")
+        evidence = json.dumps(evidence_obj, ensure_ascii=False)
+        coach_documents = saved_documents_for_question(question, kind, documents)
+        use_documents = bool(coach_documents)
+        compare_documents = should_compare_saved_documents(question, kind, documents)
+        if not use_documents:
+            result["known"] = [
+                line for line in (result.get("known") or [])
+                if not re.search(r"已上传|Uploaded |原文：|resume\.txt|jd\.txt|职位描述原文|简历原文", str(line), re.I)
+            ]
+            # 无关问题的核对证据也不带已保存材料原文
+            evidence = json.dumps({
+                "question": question,
+                "profile": profile,
+                "goals": goals,
+                "checkins": _career_checkins(client_id),
+                "documents": [],
+                "known": result.get("known"),
+                "search": result.get("search"),
+                "search_sources": result.get("search_sources") or [],
+                "search_snippets": result.get("search_snippets") or [],
+                "salary_data": result.get("salary_data"),
+            }, ensure_ascii=False)
+        elif open_next_job_question(question):
+            result["known"] = [
+                line for line in (result.get("known") or [])
+                if not re.search(r"职位描述|job description|\bjd\b|已上传的职位描述|Uploaded job description", str(line), re.I)
+            ]
+            result["comparison"] = None
+        if compare_documents and resume and jd:
+            comparison = None
+            try:
+                compared = client_chat.chat.completions.create(
+                    model="deepseek-chat",
+                    messages=[{"role": "system", "content": comparison_prompt(resume, jd, locale)}],
+                    temperature=0,
+                    max_tokens=500,
+                )
+                comparison = apply_model_comparison(
+                    {"external_taxonomy": fallback.get("taxonomy_source") and "cited", "note": ""},
+                    (compared.choices[0].message.content or "").strip(),
+                    resume, jd)
+                if (locale or "").lower().startswith("en") and comparison_labels_have_chinese(comparison):
+                    retried = client_chat.chat.completions.create(
+                        model="deepseek-chat",
+                        messages=[{"role": "system", "content": (
+                            "Write every item label strictly in English. Do not use Chinese in item labels. "
+                            "Keep resume_quote and jd_quote verbatim from the source documents.\n"
+                            + comparison_prompt(resume, jd, locale)
+                        )}],
+                        temperature=0,
+                        max_tokens=500,
+                    )
+                    comparison = apply_model_comparison(
+                        {"external_taxonomy": fallback.get("taxonomy_source") and "cited", "note": ""},
+                        (retried.choices[0].message.content or "").strip(),
+                        resume, jd)
+                    if comparison_labels_have_chinese(comparison):
+                        comparison = drop_chinese_comparison_labels(comparison)
+            except Exception as exc:
+                # 对比失败时继续写辅导，不把整次职业台退回不可用
+                print(f"[career] 材料对比不可用: {type(exc).__name__}", flush=True)
+                comparison = None
+            result["comparison"] = comparison
+        elif not compare_documents:
+            result["comparison"] = None
+        def _coach_once(lead=""):
+            prompt = coaching_prompt(result, question, locale, coach_documents)
+            if lead:
+                prompt = lead + prompt
+            response = client_chat.chat.completions.create(
+                model="deepseek-chat",
+                messages=[
+                    {"role": "system", "content": prompt},
+                    {"role": "user", "content": question or ""},
+                ],
+                temperature=0.2,
+                max_tokens=700,
+            )
+            return apply_model_coaching(
+                result, (response.choices[0].message.content or "").strip(), evidence, locale)
+
+        coached = _coach_once()
+        wrong_language = (
+            coached.get("advice_source") == "model" and coaching_wrong_language(coached, locale)
+        )
+        if coached.get("advice_source") != "model" or wrong_language:
+            # 校验失败或语言不对时再写一次。英文 locale 必须出英文，中文 locale 必须出中文。
+            lead = (
+                "Write strictly in English. Do not use Chinese characters.\n"
+                if (locale or "").lower().startswith("en") else
+                "请用中文回答。\n"
+            )
+            coached = _coach_once(lead if wrong_language or coached.get("advice_source") == "model" else "")
+        if coached.get("advice_source") != "model" or coaching_wrong_language(coached, locale):
+            kept = dict(fallback)
+            kept["problem_type"] = result.get("problem_type") or fallback.get("problem_type")
+            kept["comparison"] = result.get("comparison")
+            kept["search"] = result.get("search")
+            kept["search_note"] = result.get("search_note")
+            kept["search_sources"] = result.get("search_sources") or []
+            kept["salary_data"] = result.get("salary_data")
+            kept["salary_figures"] = result.get("salary_figures") or []
+            kept = avoid_repeated_clarifying_question(kept, previous_clarify, answered)
+            kept = ensure_clarifying_question(kept, locale)
+            kept["problem_type"] = guard_problem_type(question, kept.get("problem_type") or "") or kept.get("problem_type")
+            kept["resume_rewrite"] = _resume_rewrite_for_result(kept, resume, locale)
+            _remember_clarifying(client_id, question, kept.get("clarifying_question") or "")
+            return kept
+        coached = avoid_repeated_clarifying_question(coached, previous_clarify, answered)
+        coached = ensure_clarifying_question(coached, locale)
+        coached["problem_type"] = guard_problem_type(question, coached.get("problem_type") or "") or coached.get("problem_type")
+        coached["resume_rewrite"] = _resume_rewrite_for_result(coached, resume, locale)
+        _remember_clarifying(client_id, question, coached.get("clarifying_question") or "")
+        return coached
+    except Exception as exc:
+        print(f"[career] 模型分析不可用: {type(exc).__name__}", flush=True)
+        if result.get("problem_type") and result.get("problem_type") != fallback.get("problem_type"):
+            kept = dict(fallback)
+            kept["problem_type"] = result.get("problem_type")
+            kept["comparison"] = result.get("comparison")
+            kept["search"] = result.get("search") or "unavailable"
+            kept["search_note"] = result.get("search_note") or fallback.get("search_note")
+            kept["search_sources"] = result.get("search_sources") or []
+            kept["salary_data"] = result.get("salary_data") or "unavailable"
+            kept["salary_figures"] = result.get("salary_figures") or []
+            kept["resume_rewrite"] = []
+            return kept
+        fallback["resume_rewrite"] = fallback.get("resume_rewrite") or []
+        return fallback
+
+
+class CareerDocumentIn(BaseModel):
+    kind: str = "other"
+    filename: str = ""
+    text: str = ""
+    content_base64: str = ""
+    locale: Optional[str] = None
+
+
+class CareerIntakeIn(BaseModel):
+    from_role: Optional[str] = None
+    to_role: Optional[str] = None
+    context_note: Optional[str] = None
+    question: str = ""
+    locale: Optional[str] = None
+
+
+class CareerAnalyzeIn(BaseModel):
+    question: str = ""
+    locale: Optional[str] = None
+    clarifying_answer: Optional[str] = None
+    previous_clarifying_question: Optional[str] = None
+
+
+class CareerInterviewIn(BaseModel):
+    action: str = "start"
+    role: str = ""
+    answer: str = ""
+    question: str = ""
+    index: int = 0
+    locale: Optional[str] = None
+
+
+@app.get("/api/career/documents")
+def list_career_documents(request: Request, locale: str = ""):
+    user = require_user(request)
+    english = _viewer_locale(request, user, locale) == "en"
+    if not (DB_READY and SessionLocal):
+        return {"status": "error", "message": _copy(english, "数据库未就绪", "Database is not ready.")}
+    docs = _career_documents(user.client_id)
+    for doc in docs:
+        doc["text"] = (doc.get("text") or "")[:4000]
+    return {"status": "success", "documents": docs}
+
+
+@app.post("/api/career/documents")
+def upload_career_document(req: CareerDocumentIn, request: Request):
+    user = require_user(request)
+    english = _viewer_locale(request, user, req.locale or "") == "en"
+    kind = req.kind if req.kind in {"resume", "jd", "other"} else "other"
+    text_value = (req.text or "").strip()
+    if not text_value and req.content_base64:
+        try:
+            raw = base64.b64decode(req.content_base64)
+        except Exception:
+            return {"status": "error", "message": _copy(
+                english, "文件内容无法读取", "The file could not be read.")}
+        if len(raw) > 1_500_000:
+            return {"status": "error", "message": _copy(
+                english, "文件太大", "The file is too large.")}
+        try:
+            text_value = extract_document_text(req.filename, raw)
+        except RuntimeError as exc:
+            return {"status": "error", "message": str(exc)}
+    if not text_value:
+        return {"status": "error", "message": _copy(
+            english, "没有读到文字", "No text was found in that file.")}
+    if not (DB_READY and SessionLocal):
+        return {"status": "error", "message": _copy(english, "数据库未就绪", "Database is not ready.")}
+    db = SessionLocal()
+    try:
+        row = CareerDocument(
+            client_id=user.client_id, kind=kind,
+            filename=(req.filename or kind)[:120], text=text_value[:20000])
+        db.add(row)
+        db.commit()
+        db.refresh(row)
+        return {"status": "success", "document": {
+            "id": row.id, "kind": row.kind, "filename": row.filename,
+            "chars": len(row.text or ""),
+        }}
+    finally:
+        db.close()
+
+
+@app.delete("/api/career/documents/{doc_id}")
+def delete_career_document(doc_id: int, request: Request, locale: str = ""):
+    """只删除当前登录用户自己的一份职业材料。"""
+    user = require_user(request)
+    english = _viewer_locale(request, user, locale) == "en"
+    if not (DB_READY and SessionLocal):
+        return {"status": "error", "message": _copy(english, "数据库未就绪", "Database is not ready.")}
+    db = SessionLocal()
+    try:
+        row = db.query(CareerDocument).filter(
+            CareerDocument.id == doc_id,
+            CareerDocument.client_id == user.client_id,
+        ).first()
+        if not row:
+            raise HTTPException(status_code=404, detail=_copy(
+                english, "没有这份材料", "That document was not found."))
+        db.delete(row)
+        db.commit()
+        return {"status": "ok", "deleted_id": doc_id}
+    finally:
+        db.close()
+
+
+@app.post("/api/career/intake")
+def career_intake(req: CareerIntakeIn, request: Request):
+    """保存转型方向，并返回这一轮可核对的职业简报。"""
+    saved = put_transition(TransitionUpdate(
+        from_role=req.from_role, to_role=req.to_role, context_note=req.context_note,
+    ), request, req.locale or "")
+    if saved.get("status") != "success":
+        return saved
+    user = require_user(request)
+    locale = _viewer_locale(request, user, req.locale or "")
+    result = _career_desk_result(user.client_id, req.question, locale)
+    result["status"] = "success"
+    result["locale"] = locale
+    result["transition"] = saved.get("transition")
+    result["search_sources"] = result.get("search_sources") or []
+    result["salary_figures"] = result.get("salary_figures") or []
+    if result.get("search") != "available" or not result["search_sources"]:
+        result["salary_figures"] = []
+    if not result["salary_figures"]:
+        result["salary_data"] = "unavailable"
+    # 摘要只给模型看，不回给页面
+    result.pop("search_snippets", None)
+    return result
+
+
+@app.post("/api/career/analyze")
+def analyze_career(req: CareerAnalyzeIn, request: Request):
+    user = require_user(request)
+    locale = _viewer_locale(request, user, req.locale or "")
+    result = _career_desk_result(
+        user.client_id, req.question, locale,
+        clarifying_answer=req.clarifying_answer or "",
+        previous_clarifying_question=req.previous_clarifying_question or "",
+    )
+    result["status"] = "success"
+    result["locale"] = locale
+    english = (locale or "").lower().startswith("en")
+    result["known"] = readable_known_lines(result.get("known") or [], locale)
+    documents = _career_documents(user.client_id)
+    used_documents = saved_documents_for_question(
+        req.question, result.get("problem_type") or "", documents)
+    for doc in used_documents:
+        label = uploaded_document_label(doc.get("kind") or "other", english)
+        if not known_already_names_document(
+            result.get("known") or [], label, doc.get("text") or "", locale):
+            result["known"].append(label)
+    result["known"] = drop_bare_document_labels(result.get("known") or [], locale)
+    result = steer_open_next_job_result(result, req.question, locale)
+    result["known"] = readable_known_lines(result.get("known") or [], locale)
+    result["known"] = drop_bare_document_labels(result.get("known") or [], locale)
+    result["search_sources"] = result.get("search_sources") or []
+    if result.get("search") != "available" or not result["search_sources"]:
+        result["search"] = "unavailable"
+        result["search_sources"] = []
+        if result.get("salary_data") == "available" and not result["search_sources"]:
+            result["salary_data"] = "unavailable"
+        result["salary_figures"] = []
+    result["salary_figures"] = result.get("salary_figures") or []
+    if not result["salary_figures"]:
+        result["salary_data"] = "unavailable"
+    result["search_note"] = user_search_note(result.get("search") == "available", english)
+    if result.get("advice_source") == "model":
+        result["advice_note"] = user_advice_note(english, result.get("comparison"))
+    # 摘要只给模型看，不回给页面
+    result.pop("search_snippets", None)
+    result["resume_rewrite"] = result.get("resume_rewrite") or []
+    return result
+
+
+@app.post("/api/career/interview")
+def career_interview(req: CareerInterviewIn, request: Request):
+    user = require_user(request)
+    locale = _viewer_locale(request, user, req.locale or "")
+    role = (req.role or "").strip()
+    documents = _career_documents(user.client_id)
+    evidence = json.dumps({
+        "interview_role": role,
+        "question": req.question,
+        "answer": req.answer,
+        "candidate_background": [
+            {"kind": doc.get("kind"), "text": (doc.get("text") or "")[:2000]}
+            for doc in interview_background_documents(documents, role)
+        ],
+        "background_note": (
+            "Saved documents are candidate background only. They are not the interview role."
+            if locale == "en" else
+            "已保存材料只作为候选人背景，不是这次面试的岗位。"
+        ),
+    }, ensure_ascii=False)
+    unavailable = {
+        "status": "success",
+        "locale": locale,
+        "role": role,
+        "question": "",
+        "clear": "",
+        "present": [],
+        "missing": [],
+        "relevance": "unchecked",
+        "next_step": "",
+        "advice_source": "unavailable",
+        "follow_up_question": "",
+        "note": (
+            "Personalized interview practice is unavailable right now. This is not a prediction of an interview result."
+            if locale == "en" else
+            "面试练习的个性化分析现在不可用。这不是对面试结果的预测。"
+        ),
+    }
+    english = locale == "en"
+
+    def _has_chinese(value) -> bool:
+        return bool(re.search(r"[\u4e00-\u9fff]", json.dumps(value, ensure_ascii=False)))
+
+    def _review_once(system_prompt: str):
+        response = client_chat.chat.completions.create(
+            model="deepseek-chat",
+            messages=[{"role": "system", "content": system_prompt}],
+            temperature=0.2,
+            max_tokens=400,
+        )
+        raw = (response.choices[0].message.content or "").strip()
+        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw).strip()
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return None
+        blob = json.dumps(data, ensure_ascii=False)
+        if re.search(r"\d+\s*(万|元)", blob) and not re.search(r"\d+\s*(万|元)", evidence):
+            return None
+        present = data.get("present")
+        missing = data.get("missing")
+        relevance = data.get("relevance")
+        data["present"] = [item for item in present if isinstance(item, str)] if isinstance(present, list) else []
+        data["missing"] = [item for item in missing if isinstance(item, str)] if isinstance(missing, list) else []
+        data["relevance"] = relevance if relevance in ("related", "unclear", "unchecked") else "unchecked"
+        next_step = data.get("next_step") if isinstance(data.get("next_step"), str) else ""
+        clear = data.get("clear") if isinstance(data.get("clear"), str) else ""
+        # 模型漏写 clear 时，只要 present、missing 或 next_step 能用，就保留这次反馈
+        if not clear.strip():
+            if not (data["present"] or data["missing"] or next_step.strip()):
+                return None
+            bits = []
+            if data["present"]:
+                bits.append(("Present: " if english else "已有：") + join_interview_list(data["present"], english))
+            if data["missing"]:
+                bits.append(("Missing: " if english else "还缺：") + join_interview_list(data["missing"], english))
+            if next_step.strip():
+                bits.append(next_step.strip())
+            clear = " ".join(bits)
+        data["clear"] = address_as_user(clear, locale)
+        data["present"] = address_as_user(data["present"], locale)
+        data["missing"] = address_as_user(data["missing"], locale)
+        data["next_step"] = address_as_user(next_step, locale)
+        if english:
+            data["present"] = [tidy_english_review_text(item) for item in data["present"]]
+            data["missing"] = [tidy_english_review_text(item) for item in data["missing"]]
+            data["next_step"] = tidy_english_review_text(data["next_step"])
+        data["clear"] = format_interview_clear(
+            data["clear"], data["present"], data["missing"], data["next_step"], english)
+        data["status"] = "success"
+        data["locale"] = locale
+        data["advice_source"] = "model"
+        if english:
+            data["note"] = "Practice feedback only. This is not a prediction of an interview result."
+        else:
+            data["note"] = "这是练习反馈，不是对面试结果的预测。"
+        return data
+
+    def _question_once(system_prompt: str) -> str:
+        response = client_chat.chat.completions.create(
+            model="deepseek-chat",
+            messages=[{"role": "system", "content": system_prompt}],
+            temperature=0.2,
+            max_tokens=600,
+        )
+        return parse_interview_question(response.choices[0].message.content or "")
+
+    try:
+        if req.action == "answer":
+            prompt = (
+                "Review this interview practice answer using only the evidence. "
+                "Return JSON with clear, present, missing, relevance, next_step. "
+                "present and missing must be lists of strings. "
+                "relevance must be related, unclear, or unchecked. "
+                "Do not predict the interview result. Do not invent employers or salaries. "
+                "Address the reader as you. Do not write the candidate or the user. "
+                "Join English list items with commas only. Do not put a period before a comma. "
+                "Write clear as separate sentences for what is present, what is missing, and the next step. "
+                "Do not run those sections together. Write the review in English.\n"
+                if english else
+                "只用下面的证据审阅这段面试练习回答。返回 JSON，包含 clear、present、missing、relevance、next_step。"
+                "present 和 missing 必须是字符串列表。relevance 只能是 related、unclear 或 unchecked。"
+                "写给用户看的句子用「你」或不使用人称，不要写对方、用户、提问者。"
+                "不要预测面试结果，不要编造公司或薪资。\n"
+            )
+            data = _review_once(prompt + evidence)
+            if not data:
+                return unavailable
+            if english and _has_chinese({
+                "clear": data.get("clear"),
+                "present": data.get("present"),
+                "missing": data.get("missing"),
+                "next_step": data.get("next_step"),
+            }):
+                # 英文审阅若写成中文，再明确要求用英文写一次
+                data = _review_once(
+                    "Write strictly in English. Do not use Chinese characters.\n" + prompt + evidence
+                )
+                if not data or _has_chinese({
+                    "clear": data.get("clear"),
+                    "present": data.get("present"),
+                    "missing": data.get("missing"),
+                    "next_step": data.get("next_step"),
+                }):
+                    return unavailable
+            data["follow_up_question"] = ""
+            # 前四轮答完后给出下一题；第五题之后不再追问
+            if int(req.index or 0) < 4:
+                follow_prompt = (
+                    "Write the next interview practice question for the same role, based on the previous question and answer. "
+                    "Return only JSON {\"question\": \"...\"}. Do not predict the interview result. "
+                    "Do not invent employers or salaries. Write the question in English. "
+                    "The interview role is exactly the interview_role in the evidence. "
+                    "Do not switch to a role named in the saved documents.\n"
+                    if english else
+                    "根据上一题和刚才的回答，为同一个岗位写下一道面试练习题。只返回 JSON {\"question\": \"...\"}。"
+                    "面试岗位必须是证据里的 interview_role。不要换成已保存材料里的另一个岗位。"
+                    "不要预测面试结果，不要编造公司或薪资。\n"
+                )
+                follow_evidence = json.dumps({
+                    "interview_role": role,
+                    "previous_question": req.question,
+                    "previous_answer": req.answer,
+                    "round_index": int(req.index or 0),
+                    "candidate_background": [
+                        {"kind": doc.get("kind"), "text": (doc.get("text") or "")[:2000]}
+                        for doc in interview_background_documents(documents, role)
+                    ],
+                }, ensure_ascii=False)
+                try:
+                    follow = _question_once(follow_prompt + follow_evidence)
+                    follow_retry = (english and _has_chinese(follow)) or interview_question_leaves_requested_role(
+                        follow, role, documents)
+                    if follow and follow_retry:
+                        retry_lead = ""
+                        if english:
+                            retry_lead += "Write strictly in English. Do not use Chinese characters.\n"
+                        retry_lead += (
+                            "Keep the interview on the requested role. Do not switch to a role named in the saved documents.\n"
+                        )
+                        follow = _question_once(retry_lead + follow_prompt + follow_evidence)
+                    if (
+                        follow
+                        and not (english and _has_chinese(follow))
+                        and not interview_question_leaves_requested_role(follow, role, documents)
+                    ):
+                        data["follow_up_question"] = follow
+                except Exception as exc:
+                    # 追问失败时保留这次审阅，不把整轮练习退回不可用
+                    print(f"[career] 面试追问不可用: {type(exc).__name__}", flush=True)
+                    data["follow_up_question"] = ""
+            return data
+        prompt = (
+            "Write one interview practice question for this role, grounded in the uploaded documents. "
+            "Return only JSON {\"question\": \"...\"}. Do not write a sample answer, and do not repeat the documents. "
+            "Do not invent employers. Write the question in English. "
+            "The interview role is exactly the interview_role in the evidence. "
+            "Saved documents are candidate background only. Do not replace the requested role with a job title from a saved resume or job description.\n"
+            if english else
+            "根据这个岗位和已上传材料，写一道面试练习题。只返回 JSON {\"question\": \"...\"}。"
+            "面试岗位必须是证据里的 interview_role。已保存材料只作为候选人背景，不要把岗位换成简历或职位描述里的另一个岗位。"
+            "不要写示范回答，不要重复材料，不要编造公司。\n"
+        )
+        question = _question_once(prompt + evidence)
+        if not question:
+            return unavailable
+        needs_retry = (english and _has_chinese(question)) or interview_question_leaves_requested_role(
+            question, role, documents)
+        if needs_retry:
+            # 英文出题若写成中文，或把岗位换成已保存职位描述里的岗位，再明确要求重写一次
+            retry_lead = ""
+            if english:
+                retry_lead += "Write strictly in English. Do not use Chinese characters.\n"
+            retry_lead += (
+                "Keep the interview on the requested role. Do not switch to a role named in the saved documents.\n"
+            )
+            question = _question_once(retry_lead + prompt + evidence)
+            if not question:
+                return unavailable
+            if english and _has_chinese(question):
+                return unavailable
+            if interview_question_leaves_requested_role(question, role, documents):
+                return unavailable
+        return {
+            "status": "success",
+            "locale": locale,
+            "role": role,
+            "question": question,
+            "advice_source": "model",
+            "follow_up_question": "",
+            "note": (
+                "Practice only. This is not a prediction of an interview result."
+                if locale == "en" else
+                "这是练习，不是对面试结果的预测。"
+            ),
+        }
+    except Exception as exc:
+        print(f"[career] 面试模型不可用: {type(exc).__name__}", flush=True)
+        return unavailable
 
 
 def _best_effort_cancel_stripe(customer_id: str) -> str:
@@ -3584,7 +4359,7 @@ def chat(request: ChatRequest, http_request: Request):
             "disclaimer": disclaimer_for_locale(locale),
         }
     cid = user.client_id
-    char_id = request.character_id if request.character_id in CHARACTERS else DEFAULT_CHAR_ID
+    char_id = offered_character_id(request.character_id)
     char_config = CHARACTERS[char_id]
     # 双模式：显式换挡优先，否则按语义+时段自动识别
     mode = detect_mode(request.user_message, request.mode)
@@ -3648,13 +4423,15 @@ def chat(request: ChatRequest, http_request: Request):
             recent_records = (db.query(ChatHistory)
                               .filter(ChatHistory.character == char_id,
                                       ChatHistory.client_id == cid)
-                              .order_by(ChatHistory.id.desc()).limit(8).all())
+                              .order_by(ChatHistory.id.desc()).limit(16).all())
             recent_records.reverse()
 
         # 人设 + 目标优先的记忆 + 已确认目标 + 危机协议
+        career = _career_for_turn(cid, request.user_message, locale)
         messages = [{"role": "system", "content": build_system_prompt(
             char_id, request.user_message, mode, client_id=cid,
-            crisis_level=crisis["level"] or "", locale=locale)}]
+            crisis_level=crisis["level"] or "", locale=locale,
+            career_block=career_prompt_block(career, locale))}]
         for record in recent_records:
             # 跳过空内容与每日早安（早安是主动陪伴消息，不当作对话上下文）
             if record.content and not record.content.startswith("【早安】"):
@@ -3726,10 +4503,12 @@ def chat(request: ChatRequest, http_request: Request):
                 decision = decide_tts(cid, clean_text_for_tts, premium, tz=tz)
                 audio_filename = f"voice_{char_id}_{int(datetime.datetime.now().timestamp())}.mp3"
                 full_path = os.path.join(AUDIO_DIR, audio_filename)
-                tts_config = dict(char_config)
+                tts_config = speech_profile(char_config, locale, request.voice_variant)
                 voice_override = None
+                # 英文没有已核对的英文付费音色。中文 CosyVoice 和复刻都不拿来读英文。
+                speak_paid = paid_speech_allowed(locale, decision["allow_paid"])
                 # 只有付费额度够，才允许复刻音色；否则不能假装还是克隆声
-                if decision["allow_paid"] and request.cloned_voice and cid:
+                if speak_paid and request.cloned_voice and cid:
                     voice_override = get_cloned_voice(cid)
                 if voice_override:
                     if mode == "story":
@@ -3740,16 +4519,16 @@ def chat(request: ChatRequest, http_request: Request):
                         tts_config["ds_rate"] = 1.05
                 elif mode == "hold":
                     tts_config["ds_rate"] = (char_config.get("ds_rate") or 1.0) * 0.9
-                    tts_config["rate"] = _edge_slow(char_config.get("rate"), -6)
+                    tts_config["rate"] = _edge_slow(tts_config.get("rate"), -6)
                 elif mode == "story":
                     tts_config["ds_rate"] = (char_config.get("ds_rate") or 1.0) * 0.85
-                    tts_config["rate"] = _edge_slow(char_config.get("rate"), -10)
+                    tts_config["rate"] = _edge_slow(tts_config.get("rate"), -10)
                 outcome = {"engine": "edge", "ok": False, "paid": False, "attempted_paid": False}
                 if clean_text_for_tts:
                     outcome = run_tts_in_thread(
                         clean_text_for_tts, full_path, tts_config, request.voice_variant,
                         voice_override=voice_override or None,
-                        allow_paid=decision["allow_paid"])
+                        allow_paid=speak_paid)
                 if outcome.get("paid") and outcome.get("ok"):
                     _add_tts_used(cid, decision["period"], len(clean_text_for_tts))
                     voice_info = voice_account_view(
@@ -3787,6 +4566,7 @@ def chat(request: ChatRequest, http_request: Request):
             "mode": mode,
             "voice": voice_info,
             "goal_proposals": proposals,
+            "career": career,
             "crisis": build_crisis_payload(crisis, _contact_view(user), locale),
             "compliance": {
                 "adult_confirmed": _as_bool_or_none(user.adult_confirmed),
@@ -3903,7 +4683,7 @@ def get_audio(filename: str):
 
 
 # ================= 10. 角色系统 =================
-_VOICE_OPTION_EN = {"治愈": "Gentle", "风情": "Vivid", "沉稳": "Steady", "强势": "Firm"}
+_VOICE_OPTION_EN = {"治愈": "Gentle", "更稳": "Steadier", "沉稳": "Steady", "强势": "Firm"}
 
 
 @app.get("/api/characters")
@@ -3939,6 +4719,8 @@ def _preview_user(request: Request):
 def voice_preview(char_id: str, request: Request, variant: str = "main",
                   client_id: str = "", locale: str = ""):
     """试听。未登录、免费、试用只用 Edge。Pro 在额度内才用 CosyVoice。"""
+    if char_id in RETIRED_CHAR_IDS:
+        char_id = DEFAULT_CHAR_ID
     config = CHARACTERS.get(char_id)
     if not config:
         english = _viewer_locale(request, explicit=locale) == "en"
@@ -3947,7 +4729,6 @@ def voice_preview(char_id: str, request: Request, variant: str = "main",
     english = _viewer_locale(request, user, locale) == "en"
     premium = _premium_user(user) if user else False
     owner_id = user.client_id if user else ""
-    key_fp = hashlib.md5((ds_tts_key() + "|" + sf_tts_key() + "|v4-voice-plan").encode()).hexdigest()[:8]
     voice_override = None
     if variant == "clone":
         if not premium:
@@ -3960,25 +4741,35 @@ def voice_preview(char_id: str, request: Request, variant: str = "main",
         vtag = "clone"
     else:
         vtag = variant if variant in ("main", "alt") else "main"
-    text = config["preview"]
+    loc = "en" if english else "zh-CN"
+    profile = speech_profile(config, loc, vtag if vtag != "clone" else "main")
+    text = profile["preview"]
     decision = decide_tts(owner_id or "anonymous", text, premium and bool(owner_id))
-    engine_tag = "paid" if decision["allow_paid"] else "edge"
-    filename = f"preview_{char_id}_{vtag}_{engine_tag}_{key_fp}.mp3"
+    # 英文试听固定走英文 Edge，避免中文 CosyVoice 读英文，也避免旧的中文缓存。
+    speak_paid = paid_speech_allowed(loc, decision["allow_paid"])
+    if english:
+        voice_override = None
+    engine_tag = "paid" if speak_paid else "edge"
+    key_fp = hashlib.md5(
+        (ds_tts_key() + "|" + sf_tts_key() + "|v6-rate|" + loc + "|" + profile["voice"]
+         + "|" + profile.get("rate", "") + "|" + profile.get("pitch", "")).encode()
+    ).hexdigest()[:8]
+    filename = f"preview_{char_id}_{vtag}_{loc}_{engine_tag}_{key_fp}.mp3"
     full_path = os.path.join(AUDIO_DIR, filename)
-    edge_path = os.path.join(AUDIO_DIR, f"preview_{char_id}_{vtag}_edge_{key_fp}.mp3")
+    edge_path = os.path.join(AUDIO_DIR, f"preview_{char_id}_{vtag}_{loc}_edge_{key_fp}.mp3")
     try:
-        if decision["allow_paid"] and os.path.isfile(full_path):
+        if speak_paid and os.path.isfile(full_path):
             return FileResponse(full_path, media_type="audio/mpeg", headers={
                 "X-Voice-Engine": "cosyvoice", "X-Voice-Reason": "ok"})
-        if not decision["allow_paid"] and os.path.isfile(edge_path):
+        if not speak_paid and os.path.isfile(edge_path):
             return FileResponse(edge_path, media_type="audio/mpeg", headers={
                 "X-Voice-Engine": "edge", "X-Voice-Reason": decision["reason"]})
-        preview_config = dict(config)
+        preview_config = dict(profile)
         if voice_override:
             preview_config["ds_rate"] = 1.05
         outcome = run_tts_in_thread(
             text, full_path, preview_config, vtag,
-            voice_override=voice_override, allow_paid=decision["allow_paid"])
+            voice_override=voice_override, allow_paid=speak_paid)
         if outcome.get("paid") and outcome.get("ok"):
             _add_tts_used(owner_id, decision["period"], len(text))
             return FileResponse(full_path, media_type="audio/mpeg", headers={
