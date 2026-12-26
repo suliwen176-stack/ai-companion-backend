@@ -1578,7 +1578,7 @@ class CompanionApiTests(unittest.TestCase):
                 "question": "公司让我签竞业协议，我该签吗",
             }).json()
         self.assertEqual(kept["advice_source"], "unavailable")
-        self.assertEqual(kept["problem_type"], "layoff")
+        self.assertEqual(kept["problem_type"], "unclear")
         self.assertIsNone(kept["comparison"])
         self.assertEqual(kept["options"], [])
 
@@ -2879,7 +2879,8 @@ class CompanionApiTests(unittest.TestCase):
         self.assertEqual(first["clarifying_question"], "你想申请的目标岗位是什么？")
         self.assertTrue(first["resume_rewrite"])
         self.assertEqual(first["resume_rewrite"][0]["source_phrase"], "核对月度预算")
-        self.assertIn("result", first["resume_rewrite"][0]["missing"])
+        self.assertNotIn("result", first["resume_rewrite"][0]["missing"])
+        self.assertTrue(any("结果" in item for item in first["resume_rewrite"][0]["missing"]))
 
         def _answered(**kwargs):
             system = kwargs["messages"][0]["content"]
@@ -2918,7 +2919,15 @@ class CompanionApiTests(unittest.TestCase):
                 "previous_clarifying_question": "你想申请的目标岗位是什么？",
             }).json()
         self.assertNotEqual(second.get("clarifying_question"), "你想申请的目标岗位是什么？")
-        self.assertTrue(second.get("clarifying_question") in ("", "还没对照职位描述改一条经历"))
+        self.assertTrue(
+            second.get("clarifying_question") in ("", "还没对照职位描述改一条经历")
+            or "还没对照职位描述改一条经历" in (second.get("clarifying_question") or "")
+        )
+        self.assertTrue(
+            not second.get("clarifying_question")
+            or second["clarifying_question"].endswith("？")
+            or "什么" in second["clarifying_question"]
+        )
 
         english_user = self._register(locale="en")
         english_headers = self._auth(english_user.json()["token"])
@@ -3094,7 +3103,8 @@ class CompanionApiTests(unittest.TestCase):
             answered.get("clarifying_question"),
             "目前是否有机会在现有工作中参与跨部门项目或接触研发协作",
         )
-        self.assertEqual(answered.get("clarifying_question"), "还没写这次协作的结果")
+        self.assertIn("还没写这次协作的结果", answered.get("clarifying_question") or "")
+        self.assertTrue((answered.get("clarifying_question") or "").endswith("？"))
 
         def _new_question(**kwargs):
             system = kwargs["messages"][0]["content"]
@@ -3115,6 +3125,139 @@ class CompanionApiTests(unittest.TestCase):
                 "question": previous + "\n有，上个月一起核对过一次需求。",
             }).json()
         self.assertEqual(fresh.get("clarifying_question"), "你准备申请的目标岗位具体叫什么？")
+
+        english_gap = self._register(locale="en")
+        english_gap_headers = self._auth(english_gap.json()["token"])
+        self.client.post("/api/career/documents", headers=english_gap_headers, json={
+            "kind": "resume", "filename": "resume.txt",
+            "text": "8年科技企业财税与合规经验，熟悉财务核算。",
+        })
+        self.client.post("/api/career/documents", headers=english_gap_headers, json={
+            "kind": "jd", "filename": "jd.txt",
+            "text": "招聘产品经理：要求产品需求调研。",
+        })
+
+        def _english_known(**kwargs):
+            system = kwargs["messages"][0]["content"]
+            if "给这个职业问题分类" in system or "Classify" in system:
+                return _reply_raw('{"problem_type":"transition"}')
+            if "Compare the resume" in system or "比较简历和职位描述" in system:
+                return _reply_raw(json.dumps({
+                    "shared": [],
+                    "missing_from_resume": [{
+                        "item": "product requirement research",
+                        "jd_quote": "产品需求调研",
+                    }],
+                    "only_in_resume": [{
+                        "item": "finance accounting",
+                        "resume_quote": "财务核算",
+                    }],
+                }))
+            payload = {
+                "problem_type": "transition",
+                "known": [
+                    "Finance experience includes budget checks and compliance work.",
+                    "The product manager role asks for requirement research.",
+                ],
+                "missing": ["A project example is not written"],
+                "options": [{"option": "Write one project example", "tradeoff": "The gap stays incomplete"}],
+                "next_step": "Tonight write one project example",
+                "clarifying_question": "",
+            }
+            return _reply_raw(json.dumps(payload))
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_english_known):
+            english_gap_result = self.client.post("/api/career/analyze", headers=english_gap_headers, json={
+                "question": "I want to move from finance to product manager. What is the gap?",
+                "locale": "en",
+            }).json()
+        self.assertNotIn("Uploaded resume", english_gap_result.get("known") or [])
+        self.assertNotIn("Uploaded job description", english_gap_result.get("known") or [])
+        self.assertTrue(any("Finance experience" in item for item in english_gap_result.get("known") or []))
+
+        fragment_user = self._register(locale="zh-CN")
+        fragment_headers = self._auth(fragment_user.json()["token"])
+        self.client.post("/api/career/documents", headers=fragment_headers, json={
+            "kind": "resume", "filename": "resume.txt",
+            "text": "项目经历：整理费用数据并写报告。",
+        })
+
+        def _fragment(**kwargs):
+            system = kwargs["messages"][0]["content"]
+            if "给这个职业问题分类" in system or "Classify" in system:
+                return _reply_raw('{"problem_type":"resume"}')
+            if "改写条目" in system:
+                return _reply_raw('{"bullets":[]}')
+            fragment = "项目中你具体负责的动作细节（如数据整理方式、报告结构、分析结论）。"
+            payload = {
+                "problem_type": "resume",
+                "known": ["你负责整理费用数据并写报告"],
+                "missing": [fragment],
+                "options": [{"option": "先补上项目里你做的动作", "tradeoff": "现在还不能改写"}],
+                "next_step": "今晚写下你在项目里做的动作",
+                "clarifying_question": fragment,
+            }
+            return _reply_raw(json.dumps(payload, ensure_ascii=False))
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_fragment):
+            asked = self.client.post("/api/career/analyze", headers=fragment_headers, json={
+                "question": "帮我优化一下这份简历，把项目经历写得更清楚",
+            }).json()
+            followed = self.client.post("/api/career/analyze", headers=fragment_headers, json={
+                "question": asked["clarifying_question"] + "\n这个项目是给经营分析用的，我负责整理费用数据并写报告",
+            }).json()
+        self.assertTrue((asked.get("clarifying_question") or "").endswith("？"))
+        self.assertNotEqual(
+            asked.get("clarifying_question"),
+            "项目中你具体负责的动作细节（如数据整理方式、报告结构、分析结论）。",
+        )
+        followed_question = followed.get("clarifying_question") or ""
+        self.assertNotEqual(
+            followed_question,
+            "项目中你具体负责的动作细节（如数据整理方式、报告结构、分析结论）。",
+        )
+        self.assertTrue(not followed_question or followed_question.endswith("？") or "什么" in followed_question)
+
+        def _offer_label(**kwargs):
+            system = kwargs["messages"][0]["content"]
+            if "给这个职业问题分类" in system or "Classify" in system:
+                return _reply_raw('{"problem_type":"direction"}')
+            payload = {
+                "problem_type": "direction",
+                "known": ["你拿到了两个 offer"],
+                "missing": ["两个 offer 的条件还没写全"],
+                "options": [{"option": "先把两个 offer 列成两列", "tradeoff": "还不能替你选"}],
+                "next_step": "今晚把两个 offer 的条件列成两列",
+                "clarifying_question": "",
+            }
+            return _reply_raw(json.dumps(payload, ensure_ascii=False))
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_offer_label):
+            offer_labeled = self.client.post("/api/career/analyze", headers=fragment_headers, json={
+                "question": "我拿到两个offer，一个稳定但钱少，一个钱多但不稳定，怎么选",
+            }).json()
+        self.assertEqual(offer_labeled["problem_type"], "salary")
+
+        def _compete(**kwargs):
+            system = kwargs["messages"][0]["content"]
+            if "给这个职业问题分类" in system or "Classify" in system:
+                return _reply_raw('{"problem_type":"transition"}')
+            payload = {
+                "problem_type": "transition",
+                "known": ["公司要你签竞业协议"],
+                "missing": ["协议条款还没写"],
+                "options": [{"option": "先把协议条款列出来", "tradeoff": "还不能判断风险"}],
+                "next_step": "今晚把竞业协议条款列出来",
+                "clarifying_question": "",
+            }
+            return _reply_raw(json.dumps(payload, ensure_ascii=False))
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_compete):
+            compete = self.client.post("/api/career/analyze", headers=fragment_headers, json={
+                "question": "离职时公司要我签竞业协议，我该注意什么",
+            }).json()
+        self.assertIn(compete["problem_type"], {"workplace", "unclear"})
+        self.assertNotEqual(compete["problem_type"], "transition")
 
     def test_dashscope_base_stays_beijing_until_configured(self):
         previous = os.environ.pop("DASHSCOPE_HTTP_BASE", None)

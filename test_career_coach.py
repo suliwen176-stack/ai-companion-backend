@@ -429,7 +429,7 @@ class CareerCoachTests(unittest.TestCase):
             ["The job description asks for data analysis."], "Uploaded job description"))
         self.assertFalse(known_already_names_document(
             ["已记录的方向：财务 → 产品经理。"], "已上传的简历"))
-        from career_coach import drop_bare_document_labels, clarifying_asks_same_thing, avoid_repeated_clarifying_question
+        from career_coach import drop_bare_document_labels, clarifying_asks_same_thing, avoid_repeated_clarifying_question, ensure_clarifying_question
         self.assertEqual(
             drop_bare_document_labels(
                 ["已上传的职位描述", "已上传的简历", "职位描述原文：产品经理", "简历原文：财务经历"],
@@ -447,6 +447,10 @@ class CareerCoachTests(unittest.TestCase):
             True,
         )
         self.assertEqual(repeated["clarifying_question"], "还没写目标岗位")
+        asked_again = ensure_clarifying_question(repeated, "zh-CN")
+        self.assertIn("还没写目标岗位", asked_again["clarifying_question"])
+        self.assertTrue(asked_again["clarifying_question"].endswith("？"))
+        self.assertNotIn("跨部门", asked_again["clarifying_question"])
         only_same = avoid_repeated_clarifying_question(
             {"clarifying_question": reworded, "missing": [reworded]},
             previous,
@@ -479,7 +483,51 @@ class CareerCoachTests(unittest.TestCase):
         )
         self.assertEqual(rewritten[0]["source_phrase"], "核对月度预算")
         self.assertEqual(rewritten[0]["result"], "")
-        self.assertIn("result", rewritten[0]["missing"])
+        self.assertNotIn("result", rewritten[0]["missing"])
+        self.assertTrue(any("结果" in item for item in rewritten[0]["missing"]))
+        leaked = apply_resume_rewrite(
+            json.dumps({"bullets": [{
+                "bullet": "整理费用数据并写报告",
+                "source_phrase": "整理费用数据并写报告",
+                "missing": [
+                    "项目背景与目标（situation/task）",
+                    "个人在项目中的具体角色与动作细节",
+                    "项目成果与量化结果",
+                    "action",
+                ],
+            }]}, ensure_ascii=False),
+            "整理费用数据并写报告",
+            "zh-CN",
+        )
+        leaked_blob = " ".join(leaked[0]["missing"])
+        self.assertNotIn("situation", leaked_blob)
+        self.assertNotIn("task", leaked_blob)
+        self.assertNotIn("action", leaked_blob)
+        from career_coach import guard_problem_type, apply_model_classification, clarifying_is_question, ensure_clarifying_question
+        self.assertEqual(
+            apply_model_classification(
+                "我拿到两个offer，一个稳定但钱少，一个钱多但不稳定，怎么选",
+                '{"problem_type":"direction"}',
+            ),
+            "salary",
+        )
+        self.assertEqual(
+            guard_problem_type("离职时公司要我签竞业协议，我该注意什么", "transition"),
+            "unclear",
+        )
+        self.assertFalse(clarifying_is_question(
+            "项目中你具体负责的动作细节（如数据整理方式、报告结构、分析结论）。", "zh-CN"))
+        asked = ensure_clarifying_question({
+            "clarifying_question": "项目中你具体负责的动作细节（如数据整理方式、报告结构、分析结论）。",
+            "missing": ["项目中你具体负责的动作细节（如数据整理方式、报告结构、分析结论）。"],
+        }, "zh-CN")
+        self.assertTrue(clarifying_is_question(asked["clarifying_question"], "zh-CN"))
+        self.assertTrue(known_already_names_document(
+            ["Finance experience includes budget checks and compliance work."],
+            "Uploaded resume",
+            "8年科技企业财税与合规经验",
+            "en",
+        ))
         self.assertEqual(apply_resume_rewrite("{}", "", "zh-CN"), [])
         self.assertEqual(parse_search_web_output("搜索失败：Timeout"), [])
         self.assertEqual(

@@ -55,6 +55,8 @@ from career_coach import (
     comparison_labels_have_chinese,
     drop_chinese_comparison_labels,
     avoid_repeated_clarifying_question,
+    ensure_clarifying_question,
+    guard_problem_type,
     resume_rewrite_prompt,
     apply_resume_rewrite,
     format_interview_clear,
@@ -3246,6 +3248,7 @@ def _career_desk_result(client_id: str, question: str, locale: str,
         if not kind:
             fallback["resume_rewrite"] = []
             return fallback
+        kind = guard_problem_type(question, kind) or kind
         result["problem_type"] = kind
         # 只有这次真的搜到结果，才把搜索标成可用
         result["search"] = "unavailable"
@@ -3380,10 +3383,14 @@ def _career_desk_result(client_id: str, question: str, locale: str,
             kept["salary_data"] = result.get("salary_data")
             kept["salary_figures"] = result.get("salary_figures") or []
             kept = avoid_repeated_clarifying_question(kept, previous_clarify, answered)
+            kept = ensure_clarifying_question(kept, locale)
+            kept["problem_type"] = guard_problem_type(question, kept.get("problem_type") or "") or kept.get("problem_type")
             kept["resume_rewrite"] = _resume_rewrite_for_result(kept, resume, locale)
             _remember_clarifying(client_id, question, kept.get("clarifying_question") or "")
             return kept
         coached = avoid_repeated_clarifying_question(coached, previous_clarify, answered)
+        coached = ensure_clarifying_question(coached, locale)
+        coached["problem_type"] = guard_problem_type(question, coached.get("problem_type") or "") or coached.get("problem_type")
         coached["resume_rewrite"] = _resume_rewrite_for_result(coached, resume, locale)
         _remember_clarifying(client_id, question, coached.get("clarifying_question") or "")
         return coached
@@ -3554,7 +3561,8 @@ def analyze_career(req: CareerAnalyzeIn, request: Request):
         req.question, result.get("problem_type") or "", documents)
     for doc in used_documents:
         label = uploaded_document_label(doc.get("kind") or "other", english)
-        if not known_already_names_document(result.get("known") or [], label):
+        if not known_already_names_document(
+            result.get("known") or [], label, doc.get("text") or "", locale):
             result["known"].append(label)
     result["known"] = drop_bare_document_labels(result.get("known") or [], locale)
     result = steer_open_next_job_result(result, req.question, locale)

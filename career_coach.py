@@ -1414,29 +1414,64 @@ def known_line_refers_to_document(line: str, kind: str) -> bool:
     return any(marker in text or marker in lowered for marker in markers)
 
 
-def known_already_names_document(known, label: str) -> bool:
-    """已知事实里已有这则材料的任何说法时，不再追加光秃标签。"""
+def _bare_document_labels(locale: str = "zh-CN") -> set:
+    english = _english(locale)
+    return {
+        uploaded_document_label("resume", english),
+        uploaded_document_label("jd", english),
+        uploaded_document_label("resume", not english),
+        uploaded_document_label("jd", not english),
+    }
+
+
+def _known_line_is_boilerplate(line: str) -> bool:
+    text = str(line or "").strip()
+    return bool(re.match(
+        r"^(Direction on file:|Active goal:|Latest check-in:|已记录的方向：|进行中的目标：|最近一条进展：)",
+        text,
+    ))
+
+
+def known_has_substantive_facts(known, locale: str = "zh-CN") -> bool:
+    """已知事实里是否已有光秃标签和方向套话以外的内容。"""
+    bare = _bare_document_labels(locale)
+    for line in known or []:
+        text = str(line).strip()
+        if text and text not in bare and not _known_line_is_boilerplate(text):
+            return True
+    return False
+
+
+def known_already_names_document(known, label: str, document_text: str = "", locale: str = "zh-CN") -> bool:
+    """已知事实已提到这份材料，或已有其他实质事实时，不再追加光秃标签。"""
     kind = _document_kind_from_label(label)
-    if not kind:
-        return False
-    return any(known_line_refers_to_document(line, kind) for line in (known or []))
+    if kind and any(known_line_refers_to_document(line, kind) for line in (known or [])):
+        return True
+    # 英文已知事实可能用英文描述中文简历，却不出现 resume 这个词
+    if _english(locale) and document_text and known_has_substantive_facts(known, locale):
+        return True
+    return False
 
 
-def drop_bare_document_labels(known, locale: str = "zh-CN") -> list:
-    """已有更长句子点名这份材料时，去掉光秃的上传标签。"""
+def drop_bare_document_labels(known, locale: str = "zh-CN", documents=None) -> list:
+    """已有更长句子或其他实质事实时，去掉光秃的上传标签。"""
     english = _english(locale)
     bare = {
         uploaded_document_label("resume", english): "resume",
         uploaded_document_label("jd", english): "jd",
     }
     lines = [str(line) for line in (known or [])]
+    substantive = known_has_substantive_facts(lines, locale)
     kept = []
     for line in lines:
         text = line.strip()
         kind = bare.get(text)
-        if kind and any(
-            known_line_refers_to_document(other, kind) and str(other).strip() != text
-            for other in lines
+        if kind and (
+            (english and substantive)
+            or any(
+                known_line_refers_to_document(other, kind) and str(other).strip() != text
+                for other in lines
+            )
         ):
             continue
         kept.append(line)
@@ -2060,8 +2095,21 @@ def apply_model_classification(question: str, raw: str) -> str:
         return ""
     kind = (data or {}).get("problem_type") if isinstance(data, dict) else ""
     if kind in PROBLEM_TYPES:
-        return kind
+        return guard_problem_type(question, kind)
     return ""
+
+
+def guard_problem_type(question: str, kind: str) -> str:
+    """问题已经点明 offer、薪资或竞业时，不让模型改成别的类型。"""
+    text = question or ""
+    current = kind if kind in PROBLEM_TYPES else ""
+    if re.search(r"offer|薪资|工资|薪酬|涨薪|salary|compensation|\bpay\b", text, re.I):
+        return "salary"
+    if re.search(r"竞业", text):
+        if current in {"workplace", "unclear"}:
+            return current
+        return "unclear"
+    return current
 
 
 _GENERIC_COMPANY_STEMS = {"科技", "网络", "咨询", "金融", "贸易", "建筑", "原", "本", "该", "贵"}
@@ -2302,7 +2350,10 @@ def apply_model_coaching(result: dict, raw: str, evidence: str, locale: str = "z
         updated["clarifying_question"] = localize_direction_labels(
             address_as_user(clarifying, locale), locale)
     if data.get("problem_type") in PROBLEM_TYPES:
-        updated["problem_type"] = data.get("problem_type")
+        updated["problem_type"] = guard_problem_type(
+            str((result or {}).get("question") or ""), data.get("problem_type"))
+        if not updated["problem_type"]:
+            updated["problem_type"] = data.get("problem_type")
     updated["advice_source"] = "model"
     updated["advice_note"] = user_advice_note(english, updated.get("comparison"))
     updated["search_note"] = user_search_note(updated.get("search") == "available", english)
@@ -2340,6 +2391,48 @@ def clarifying_asks_same_thing(left: str, right: str) -> bool:
     if not union:
         return False
     return (len(grams_a & grams_b) / len(union)) >= 0.55
+
+
+def clarifying_is_question(text: str, locale: str = "zh-CN") -> bool:
+    """追问必须是一句问话，不能是名词短语。"""
+    value = (text or "").strip()
+    if not value:
+        return False
+    if _english(locale):
+        return value.endswith("?") or bool(re.match(
+            r"^(what|which|who|whom|when|where|why|how|do|does|did|is|are|can|could|would|will)\b",
+            value,
+            re.I,
+        ))
+    return value.endswith("？") or value.endswith("?") or bool(re.search(
+        r"吗|呢|什么|哪些|哪一|是否|有没有|怎么|如何|多少", value))
+
+
+def clarifying_question_from_missing(text: str, locale: str = "zh-CN") -> str:
+    """把还缺的一点改成可以回答的问句。"""
+    value = (text or "").strip().rstrip("。.;；")
+    if not value:
+        return ""
+    if clarifying_is_question(value, locale):
+        if _english(locale) and not value.endswith("?"):
+            return value + "?"
+        if not _english(locale) and not value.endswith(("？", "?")):
+            return value + "？"
+        return value
+    if _english(locale):
+        return "Can you add this detail: " + value + "?"
+    return "请补充这一点：" + value + "，具体是什么？"
+
+
+def ensure_clarifying_question(result: dict, locale: str = "zh-CN") -> dict:
+    """clarifying_question 必须是问句。名词短语改成问句，或换一条能问的缺失点。"""
+    updated = dict(result or {})
+    current = str(updated.get("clarifying_question") or "").strip()
+    if not current:
+        return updated
+    # 名词短语直接改成问句，避免又捡回已经回答过的那一句
+    updated["clarifying_question"] = clarifying_question_from_missing(current, locale)
+    return updated
 
 
 def avoid_repeated_clarifying_question(result: dict, previous_question: str, answered: bool) -> dict:
@@ -2386,6 +2479,45 @@ def resume_rewrite_prompt(resume_text: str, locale: str = "zh-CN") -> str:
     )
 
 
+def rewrite_missing_phrase(key: str, locale: str = "zh-CN") -> str:
+    """内部字段名改成给用户看的缺项说明。"""
+    english = _english(locale)
+    phrases = {
+        "situation": ("the project background", "项目背景"),
+        "task": ("the project goal", "项目目标"),
+        "action": ("what you personally did", "你具体做了什么"),
+        "result": ("the result", "结果"),
+    }
+    english_phrase, chinese_phrase = phrases.get(key, (key, key))
+    return english_phrase if english else chinese_phrase
+
+
+def missing_already_covers(missing, key: str) -> bool:
+    blob = " ".join(str(item) for item in (missing or []))
+    hints = {
+        "situation": ("背景", "情境", "background", "situation"),
+        "task": ("目标", "任务", "goal", "task"),
+        "action": ("动作", "负责", "做了", "action", "did"),
+        "result": ("结果", "成果", "result"),
+    }
+    return any(hint in blob.lower() or hint in blob for hint in hints.get(key, ()))
+
+
+def tidy_rewrite_missing(missing, locale: str = "zh-CN") -> list:
+    """去掉 missing 里的内部字段名，换成可读说明。"""
+    cleaned = []
+    for item in missing or []:
+        text = str(item).strip()
+        text = re.sub(r"[（(]\s*situation\s*/\s*task\s*[）)]", "", text, flags=re.I)
+        text = re.sub(r"[（(]\s*(situation|task|action|result)\s*[）)]", "", text, flags=re.I)
+        if text.lower() in {"situation", "task", "action", "result"}:
+            text = rewrite_missing_phrase(text.lower(), locale)
+        text = re.sub(r"\s+", " ", text).strip(" ,，、")
+        if text and text not in cleaned:
+            cleaned.append(text)
+    return cleaned
+
+
 def apply_resume_rewrite(raw: str, resume_text: str, locale: str = "zh-CN") -> list:
     """核对改写条目。原文没有的数字或结果丢掉，不编造。"""
     resume = resume_text or ""
@@ -2419,19 +2551,21 @@ def apply_resume_rewrite(raw: str, resume_text: str, locale: str = "zh-CN") -> l
                 break
         if invented:
             continue
-        missing = [str(item) for item in (row.get("missing") or []) if str(item).strip()]
+        missing = tidy_rewrite_missing(row.get("missing") or [], locale)
         parts = {}
         for key in ("situation", "task", "action", "result"):
             value = str(row.get(key) or "").strip()
             if value and value not in resume and not _quote_supported(value, resume):
-                if key not in missing:
-                    missing.append(key)
+                phrase = rewrite_missing_phrase(key, locale)
+                if phrase not in missing and not missing_already_covers(missing, key):
+                    missing.append(phrase)
                 value = ""
             parts[key] = value
         if parts["result"] and parts["result"] not in resume and not _quote_supported(parts["result"], resume):
             parts["result"] = ""
-            if "result" not in missing:
-                missing.append("result")
+            phrase = rewrite_missing_phrase("result", locale)
+            if phrase not in missing and not missing_already_covers(missing, "result"):
+                missing.append(phrase)
         kept.append({
             "bullet": bullet,
             "source_phrase": source,
