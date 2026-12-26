@@ -2465,6 +2465,8 @@ def resume_rewrite_prompt(resume_text: str, locale: str = "zh-CN") -> str:
             "Each source_phrase must be copied verbatim from the resume. "
             "Use situation, task, action, and result only when that part is in the resume. "
             "If a result or number is not in the resume, leave it empty and put that part in missing. "
+            "Each missing item must be a short English sentence saying what the resume did not state. "
+            "Do not return bare labels such as result, quantified result, context, or background. "
             "Do not invent employers, numbers, or results. Write bullet text in English. "
             "source_phrase may stay in the resume language.\n"
             + payload
@@ -2474,22 +2476,92 @@ def resume_rewrite_prompt(resume_text: str, locale: str = "zh-CN") -> str:
         '{"bullets":[{"bullet":"...","source_phrase":"...","situation":"","task":"","action":"","result":"","missing":[]}]} 。'
         "每条 source_phrase 必须从简历原文摘录。"
         "situation、task、action、result 只有简历里写了才填写。"
-        "结果或数字如果原文没有，就留空，并把这一部分写进 missing。不要编造公司、数字或结果。\n"
+        "结果或数字如果原文没有，就留空，并把这一部分写进 missing。"
+        "missing 每条都要写成一句短句，说明简历没有写明什么。"
+        "不要只返回结果、量化指标、应用场景、项目背景、项目目标、你具体做了什么这类短标签。"
+        "不要编造公司、数字或结果。\n"
         + payload
     )
 
 
 def rewrite_missing_phrase(key: str, locale: str = "zh-CN") -> str:
-    """内部字段名改成给用户看的缺项说明。"""
+    """内部字段名改成给用户看的缺项短句。"""
     english = _english(locale)
     phrases = {
-        "situation": ("the project background", "项目背景"),
-        "task": ("the project goal", "项目目标"),
-        "action": ("what you personally did", "你具体做了什么"),
-        "result": ("the result", "结果"),
+        "situation": (
+            "The resume does not state the project background.",
+            "简历未写明这项工作的项目背景",
+        ),
+        "task": (
+            "The resume does not state the project goal.",
+            "简历未写明这项工作的项目目标",
+        ),
+        "action": (
+            "The resume does not state what you personally did.",
+            "简历未写明你在这项工作中具体做了什么",
+        ),
+        "result": (
+            "The resume does not state the result of this work.",
+            "简历未写明这项工作的具体结果",
+        ),
     }
     english_phrase, chinese_phrase = phrases.get(key, (key, key))
     return english_phrase if english else chinese_phrase
+
+
+def expand_bare_missing_label(text: str, locale: str = "zh-CN") -> str:
+    """短标签改成说明简历没写什么的短句。已经是完整说法的保持原样。"""
+    value = (text or "").strip().rstrip("。.")
+    if not value:
+        return ""
+    english = _english(locale)
+    labels = {
+        "结果": "简历未写明这项工作的具体结果",
+        "量化指标": "简历未写明这项工作的量化指标",
+        "量化结果": "简历未写明这项工作的量化结果",
+        "应用场景": "简历未写明这项工作的应用场景",
+        "项目背景": "简历未写明这项工作的项目背景",
+        "项目目标": "简历未写明这项工作的项目目标",
+        "你具体做了什么": "简历未写明你在这项工作中具体做了什么",
+        "result": "The resume does not state the result of this work.",
+        "the result": "The resume does not state the result of this work.",
+        "quantified result": "The resume does not state a quantified result for this work.",
+        "quantified results": "The resume does not state a quantified result for this work.",
+        "context": "The resume does not state the context of this work.",
+        "background": "The resume does not state the background of this work.",
+        "the project background": "The resume does not state the project background.",
+        "the project goal": "The resume does not state the project goal.",
+        "what you personally did": "The resume does not state what you personally did.",
+    }
+    mapped = labels.get(value) or labels.get(value.lower())
+    if not mapped:
+        return text.strip()
+    if english and re.search(r"[\u4e00-\u9fff]", mapped):
+        # 英文回复里的中文短标签，改成英文短句
+        chinese_to_english = {
+            "结果": "The resume does not state the result of this work.",
+            "量化指标": "The resume does not state a quantified result for this work.",
+            "量化结果": "The resume does not state a quantified result for this work.",
+            "应用场景": "The resume does not state the context of this work.",
+            "项目背景": "The resume does not state the project background.",
+            "项目目标": "The resume does not state the project goal.",
+            "你具体做了什么": "The resume does not state what you personally did.",
+        }
+        return chinese_to_english.get(value, mapped)
+    if not english and not re.search(r"[\u4e00-\u9fff]", mapped):
+        english_to_chinese = {
+            "result": "简历未写明这项工作的具体结果",
+            "the result": "简历未写明这项工作的具体结果",
+            "quantified result": "简历未写明这项工作的量化结果",
+            "quantified results": "简历未写明这项工作的量化结果",
+            "context": "简历未写明这项工作的应用场景",
+            "background": "简历未写明这项工作的项目背景",
+            "the project background": "简历未写明这项工作的项目背景",
+            "the project goal": "简历未写明这项工作的项目目标",
+            "what you personally did": "简历未写明你在这项工作中具体做了什么",
+        }
+        return english_to_chinese.get(value.lower(), mapped)
+    return mapped
 
 
 def missing_already_covers(missing, key: str) -> bool:
@@ -2513,6 +2585,16 @@ def tidy_rewrite_missing(missing, locale: str = "zh-CN") -> list:
         if text.lower() in {"situation", "task", "action", "result"}:
             text = rewrite_missing_phrase(text.lower(), locale)
         text = re.sub(r"\s+", " ", text).strip(" ,，、")
+        parts = [part.strip() for part in re.split(r"[,，、]", text) if part.strip()]
+        if len(parts) > 1 and all(
+            expand_bare_missing_label(part, locale) != part for part in parts
+        ):
+            for part in parts:
+                sentence = expand_bare_missing_label(part, locale)
+                if sentence and sentence not in cleaned:
+                    cleaned.append(sentence)
+            continue
+        text = expand_bare_missing_label(text, locale)
         if text and text not in cleaned:
             cleaned.append(text)
     return cleaned

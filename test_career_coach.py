@@ -503,6 +503,53 @@ class CareerCoachTests(unittest.TestCase):
         self.assertNotIn("situation", leaked_blob)
         self.assertNotIn("task", leaked_blob)
         self.assertNotIn("action", leaked_blob)
+        short_labels = apply_resume_rewrite(
+            json.dumps({"bullets": [{
+                "bullet": "整理费用数据并写报告",
+                "source_phrase": "整理费用数据并写报告",
+                "missing": ["结果", "量化指标", "应用场景, 结果, 你具体做了什么", "项目背景"],
+            }]}, ensure_ascii=False),
+            "整理费用数据并写报告",
+            "zh-CN",
+        )
+        short_blob = " ".join(short_labels[0]["missing"])
+        for label in ("结果", "量化指标", "应用场景", "项目背景", "你具体做了什么"):
+            self.assertNotIn(label, short_labels[0]["missing"])
+        self.assertIn("简历未写明这项工作的具体结果", short_blob)
+        self.assertIn("简历未写明这项工作的量化指标", short_blob)
+        self.assertIn("简历未写明这项工作的应用场景", short_blob)
+        self.assertIn("简历未写明这项工作的项目背景", short_blob)
+        self.assertIn("简历未写明你在这项工作中具体做了什么", short_blob)
+        self.assertTrue(all("未写明" in item for item in short_labels[0]["missing"]))
+        english_labels = apply_resume_rewrite(
+            json.dumps({"bullets": [{
+                "bullet": "Organized expense data and wrote the report.",
+                "source_phrase": "整理费用数据并写报告",
+                "missing": ["result", "quantified result", "context", "background"],
+            }]}),
+            "整理费用数据并写报告",
+            "en",
+        )
+        english_blob = " ".join(english_labels[0]["missing"])
+        for label in ("result", "quantified result", "context", "background"):
+            self.assertNotIn(label, english_labels[0]["missing"])
+        self.assertIn("does not state the result", english_blob)
+        self.assertIn("quantified result", english_blob)
+        self.assertIn("does not state the context", english_blob)
+        self.assertIn("does not state the background", english_blob)
+        kept_sentence = apply_resume_rewrite(
+            json.dumps({"bullets": [{
+                "bullet": "整理费用数据并写报告",
+                "source_phrase": "整理费用数据并写报告",
+                "missing": ["未说明月结、预算和费用分析的具体成果或量化结果"],
+            }]}, ensure_ascii=False),
+            "整理费用数据并写报告",
+            "zh-CN",
+        )
+        self.assertEqual(
+            kept_sentence[0]["missing"],
+            ["未说明月结、预算和费用分析的具体成果或量化结果"],
+        )
         from career_coach import guard_problem_type, apply_model_classification, clarifying_is_question, ensure_clarifying_question
         self.assertEqual(
             apply_model_classification(
