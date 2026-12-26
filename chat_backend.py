@@ -51,6 +51,7 @@ from career_coach import (
     steer_open_next_job_result,
     uploaded_document_label,
     known_already_names_document,
+    drop_bare_document_labels,
     comparison_labels_have_chinese,
     drop_chinese_comparison_labels,
     avoid_repeated_clarifying_question,
@@ -3555,8 +3556,10 @@ def analyze_career(req: CareerAnalyzeIn, request: Request):
         label = uploaded_document_label(doc.get("kind") or "other", english)
         if not known_already_names_document(result.get("known") or [], label):
             result["known"].append(label)
+    result["known"] = drop_bare_document_labels(result.get("known") or [], locale)
     result = steer_open_next_job_result(result, req.question, locale)
     result["known"] = readable_known_lines(result.get("known") or [], locale)
+    result["known"] = drop_bare_document_labels(result.get("known") or [], locale)
     result["search_sources"] = result.get("search_sources") or []
     if result.get("search") != "available" or not result["search_sources"]:
         result["search"] = "unavailable"

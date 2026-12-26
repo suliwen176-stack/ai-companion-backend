@@ -419,8 +419,46 @@ class CareerCoachTests(unittest.TestCase):
         from career_coach import known_already_names_document, apply_resume_rewrite, comparison_labels_have_chinese
         self.assertTrue(known_already_names_document(
             ["已上传的简历：5年财务经历"], "已上传的简历"))
+        self.assertTrue(known_already_names_document(
+            ["简历原文：5年财务经历"], "已上传的简历"))
+        self.assertTrue(known_already_names_document(
+            ["职位描述原文：产品经理要求数据分析"], "已上传的职位描述"))
+        self.assertTrue(known_already_names_document(
+            ["The resume lists five years of finance work."], "Uploaded resume"))
+        self.assertTrue(known_already_names_document(
+            ["The job description asks for data analysis."], "Uploaded job description"))
         self.assertFalse(known_already_names_document(
             ["已记录的方向：财务 → 产品经理。"], "已上传的简历"))
+        from career_coach import drop_bare_document_labels, clarifying_asks_same_thing, avoid_repeated_clarifying_question
+        self.assertEqual(
+            drop_bare_document_labels(
+                ["已上传的职位描述", "已上传的简历", "职位描述原文：产品经理", "简历原文：财务经历"],
+                "zh-CN",
+            ),
+            ["职位描述原文：产品经理", "简历原文：财务经历"],
+        )
+        previous = "你目前有没有机会在现有工作中参与跨部门项目，或者接触研发协作？"
+        reworded = "目前是否有机会在现有工作中参与跨部门项目或接触研发协作"
+        self.assertTrue(clarifying_asks_same_thing(previous, reworded))
+        self.assertFalse(clarifying_asks_same_thing(previous, "你的目标岗位是什么？"))
+        repeated = avoid_repeated_clarifying_question(
+            {"clarifying_question": reworded, "missing": [reworded, "还没写目标岗位"]},
+            previous,
+            True,
+        )
+        self.assertEqual(repeated["clarifying_question"], "还没写目标岗位")
+        only_same = avoid_repeated_clarifying_question(
+            {"clarifying_question": reworded, "missing": [reworded]},
+            previous,
+            True,
+        )
+        self.assertEqual(only_same["clarifying_question"], "")
+        fresh = avoid_repeated_clarifying_question(
+            {"clarifying_question": "你的目标岗位是什么？", "missing": ["目标岗位还没写"]},
+            previous,
+            True,
+        )
+        self.assertEqual(fresh["clarifying_question"], "你的目标岗位是什么？")
         self.assertTrue(comparison_labels_have_chinese({
             "shared": ["数据分析经验"],
             "missing_from_resume": [],

@@ -2030,8 +2030,10 @@ class CompanionApiTests(unittest.TestCase):
         self.assertIn("财税数字化产品经理", prompts[0])
         self.assertEqual(gap["comparison"]["shared"], ["跨部门沟通协作"])
         self.assertNotIn("自己找", gap.get("next_step") or "")
-        self.assertTrue(any("已上传的简历" in item for item in gap.get("known") or []))
-        self.assertTrue(any("已上传的职位描述" in item for item in gap.get("known") or []))
+        self.assertTrue(any("简历" in item for item in gap.get("known") or []))
+        self.assertTrue(any("职位描述" in item for item in gap.get("known") or []))
+        self.assertNotIn("已上传的简历", gap.get("known") or [])
+        self.assertNotIn("已上传的职位描述", gap.get("known") or [])
         self.assertFalse(any("resume.txt" in item or "jd.txt" in item for item in gap.get("known") or []))
         self.assertNotIn("deepseek-chat", gap.get("advice_note") or "")
         self.assertNotIn("确定性核对", gap.get("advice_note") or "")
@@ -2490,8 +2492,10 @@ class CompanionApiTests(unittest.TestCase):
         self.assertIn("财务核算", prompts[0])
         self.assertIn("财税数字化产品经理", prompts[0])
         self.assertEqual(gap["comparison"]["shared"], ["cross-team collaboration"])
-        self.assertTrue(any("Uploaded resume" in item for item in gap.get("known") or []))
-        self.assertTrue(any("Uploaded job description" in item for item in gap.get("known") or []))
+        self.assertTrue(any("resume" in item.lower() for item in gap.get("known") or []))
+        self.assertTrue(any("job description" in item.lower() for item in gap.get("known") or []))
+        self.assertNotIn("Uploaded resume", gap.get("known") or [])
+        self.assertNotIn("Uploaded job description", gap.get("known") or [])
 
     def test_english_locale_retries_chinese_coaching_then_falls_back(self):
         registered = self._register(locale="en")
@@ -2619,7 +2623,8 @@ class CompanionApiTests(unittest.TestCase):
         self.assertTrue(prompts)
         self.assertIn("财税数字化产品经理", prompts[0])
         self.assertNotIn("财务核算", prompts[0])
-        self.assertTrue(any("已上传的职位描述" in item for item in analyzed.get("known") or []))
+        self.assertTrue(any("职位描述" in item for item in analyzed.get("known") or []))
+        self.assertNotIn("已上传的职位描述", analyzed.get("known") or [])
         self.assertNotIn("自己找", analyzed.get("next_step") or "")
         self.assertNotIn("search_snippets", analyzed)
 
@@ -3041,6 +3046,75 @@ class CompanionApiTests(unittest.TestCase):
                 "question": "请帮我看这份简历",
             }).json()
         self.assertEqual(missing_resume.get("resume_rewrite"), [])
+
+        follow = self._register(locale="zh-CN")
+        follow_headers = self._auth(follow.json()["token"])
+        previous = "你目前有没有机会在现有工作中参与跨部门项目，或者接触研发协作？"
+
+        def _ask(**kwargs):
+            system = kwargs["messages"][0]["content"]
+            if "给这个职业问题分类" in system or "Classify" in system:
+                return _reply_raw('{"problem_type":"transition"}')
+            payload = {
+                "problem_type": "transition",
+                "known": ["已记录方向是财务到产品经理"],
+                "missing": ["还没写跨部门协作经历"],
+                "options": [{"option": "先写一段协作经历", "tradeoff": "还不能判断差距"}],
+                "next_step": "今晚写一段协作经历",
+                "clarifying_question": previous,
+            }
+            return _reply_raw(json.dumps(payload, ensure_ascii=False))
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_ask):
+            asked = self.client.post("/api/career/analyze", headers=follow_headers, json={
+                "question": "我想从财务转产品经理，差距在哪",
+            }).json()
+        self.assertEqual(asked["clarifying_question"], previous)
+
+        def _reworded(**kwargs):
+            system = kwargs["messages"][0]["content"]
+            if "给这个职业问题分类" in system or "Classify" in system:
+                return _reply_raw('{"problem_type":"transition"}')
+            reworded = "目前是否有机会在现有工作中参与跨部门项目或接触研发协作"
+            payload = {
+                "problem_type": "transition",
+                "known": ["你说过可以参与一次跨部门项目"],
+                "missing": [reworded, "还没写这次协作的结果"],
+                "options": [{"option": "先写下这次协作的结果", "tradeoff": "还要补证据"}],
+                "next_step": "今晚写下这次协作的结果",
+                "clarifying_question": reworded,
+            }
+            return _reply_raw(json.dumps(payload, ensure_ascii=False))
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_reworded):
+            answered = self.client.post("/api/career/analyze", headers=follow_headers, json={
+                "question": previous + "\n有，上个月一起核对过一次需求。",
+            }).json()
+        self.assertNotEqual(
+            answered.get("clarifying_question"),
+            "目前是否有机会在现有工作中参与跨部门项目或接触研发协作",
+        )
+        self.assertEqual(answered.get("clarifying_question"), "还没写这次协作的结果")
+
+        def _new_question(**kwargs):
+            system = kwargs["messages"][0]["content"]
+            if "给这个职业问题分类" in system or "Classify" in system:
+                return _reply_raw('{"problem_type":"transition"}')
+            payload = {
+                "problem_type": "transition",
+                "known": ["协作结果已经写下"],
+                "missing": ["目标岗位还没写清"],
+                "options": [{"option": "先写下目标岗位", "tradeoff": "现在还不能对照"}],
+                "next_step": "今晚写下目标岗位",
+                "clarifying_question": "你准备申请的目标岗位具体叫什么？",
+            }
+            return _reply_raw(json.dumps(payload, ensure_ascii=False))
+
+        with patch.object(chat_backend.client_chat.chat.completions, "create", side_effect=_new_question):
+            fresh = self.client.post("/api/career/analyze", headers=follow_headers, json={
+                "question": previous + "\n有，上个月一起核对过一次需求。",
+            }).json()
+        self.assertEqual(fresh.get("clarifying_question"), "你准备申请的目标岗位具体叫什么？")
 
     def test_dashscope_base_stays_beijing_until_configured(self):
         previous = os.environ.pop("DASHSCOPE_HTTP_BASE", None)

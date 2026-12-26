@@ -1392,16 +1392,55 @@ def uploaded_document_label(kind: str, english: bool) -> str:
     return english_label if english else chinese_label
 
 
-def known_already_names_document(known, label: str) -> bool:
-    """已知事实里已有这则材料的名称或更长的同名句子时，不再追加光秃标签。"""
-    needle = (label or "").strip()
-    if not needle:
+def _document_kind_from_label(label: str) -> str:
+    text = (label or "").strip().lower()
+    if "职位描述" in (label or "") or "job description" in text:
+        return "jd"
+    if "简历" in (label or "") or "resume" in text:
+        return "resume"
+    return ""
+
+
+def known_line_refers_to_document(line: str, kind: str) -> bool:
+    """已知事实是否在说这份简历或职位描述。"""
+    text = str(line or "")
+    lowered = text.lower()
+    if kind == "jd":
+        markers = ("职位描述原文", "已上传的职位描述", "职位描述", "岗位描述", "uploaded job description", "job description")
+    elif kind == "resume":
+        markers = ("简历原文", "已上传的简历", "uploaded resume", "resume", "简历")
+    else:
         return False
-    for line in known or []:
-        text = str(line).strip()
-        if text == needle or text.startswith(needle):
-            return True
-    return False
+    return any(marker in text or marker in lowered for marker in markers)
+
+
+def known_already_names_document(known, label: str) -> bool:
+    """已知事实里已有这则材料的任何说法时，不再追加光秃标签。"""
+    kind = _document_kind_from_label(label)
+    if not kind:
+        return False
+    return any(known_line_refers_to_document(line, kind) for line in (known or []))
+
+
+def drop_bare_document_labels(known, locale: str = "zh-CN") -> list:
+    """已有更长句子点名这份材料时，去掉光秃的上传标签。"""
+    english = _english(locale)
+    bare = {
+        uploaded_document_label("resume", english): "resume",
+        uploaded_document_label("jd", english): "jd",
+    }
+    lines = [str(line) for line in (known or [])]
+    kept = []
+    for line in lines:
+        text = line.strip()
+        kind = bare.get(text)
+        if kind and any(
+            known_line_refers_to_document(other, kind) and str(other).strip() != text
+            for other in lines
+        ):
+            continue
+        kept.append(line)
+    return kept
 
 
 def readable_known_lines(lines, locale: str = "zh-CN") -> list:
@@ -2274,19 +2313,48 @@ def _norm_question(text: str) -> str:
     return re.sub(r"\s+", "", (text or "").strip())
 
 
+def _question_content(text: str) -> str:
+    """去掉人称、语气和标点，留下追问在问的内容。"""
+    value = (text or "").strip().lower()
+    value = re.sub(r"[？?！!。．，,、；;：:\s]", "", value)
+    for filler in (
+        "你", "您", "目前", "当前", "现在", "是否", "有没有", "有无",
+        "或者", "或", "吗", "呢", "么",
+        "do you", "does", "is there", "are there", "currently", "now",
+    ):
+        value = value.replace(filler, "")
+    return value
+
+
+def clarifying_asks_same_thing(left: str, right: str) -> bool:
+    """措辞、人称或标点变了，但问的还是同一件事。"""
+    a = _question_content(left)
+    b = _question_content(right)
+    if not a or not b:
+        return False
+    if a == b or a in b or b in a:
+        return True
+    grams_a = {a[i:i + 2] for i in range(len(a) - 1)} if len(a) >= 2 else {a}
+    grams_b = {b[i:i + 2] for i in range(len(b) - 1)} if len(b) >= 2 else {b}
+    union = grams_a | grams_b
+    if not union:
+        return False
+    return (len(grams_a & grams_b) / len(union)) >= 0.55
+
+
 def avoid_repeated_clarifying_question(result: dict, previous_question: str, answered: bool) -> dict:
-    """用户已经回答过的追问不再原样返回。"""
+    """用户已经回答过的追问不再换个说法再问一遍。"""
     updated = dict(result or {})
     current = str(updated.get("clarifying_question") or "").strip()
     previous = (previous_question or "").strip()
     if not answered or not current or not previous:
         return updated
-    if _norm_question(current) != _norm_question(previous):
+    if not clarifying_asks_same_thing(current, previous):
         return updated
     replacement = ""
     for item in updated.get("missing") or []:
         text = str(item).strip()
-        if text and _norm_question(text) != _norm_question(previous):
+        if text and not clarifying_asks_same_thing(text, previous) and not clarifying_asks_same_thing(text, current):
             replacement = text
             break
     updated["clarifying_question"] = replacement
